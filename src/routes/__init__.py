@@ -3,6 +3,7 @@
 """
 
 from .admin import AdminBlueprint
+from .admin_customer import AdminCustomerBlueprint
 from .admin_role import AdminRoleBlueprint
 from .authentication_authorisation import LoginBlueprint
 # from .bankaccount import BankaccountBlueprint

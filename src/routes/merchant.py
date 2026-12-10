@@ -31,3 +31,5 @@ MerchantBlueprint.route("/merchants/me/onboarding", methods=['GET'])(
     jwt_required(MerchantDashboardResource.onboarding))
 MerchantBlueprint.route("/merchants/me/charges", methods=['GET'])(
     jwt_required(MerchantDashboardResource.charges))
+MerchantBlueprint.route("/merchants/me/receiving", methods=['GET'])(
+    jwt_required(MerchantDashboardResource.receiving))
