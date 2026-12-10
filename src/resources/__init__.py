@@ -3,6 +3,7 @@
 """
 
 from .admin import AdminResource
+from .admin_customer import AdminCustomerResource
 from .admin_role import AdminRoleResource
 from .bank_account import BankAccountResource
 from .beneficiary import BeneficiaryResource

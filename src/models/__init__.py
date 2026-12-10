@@ -9,6 +9,7 @@ from flask_sqlalchemy import SQLAlchemy
 db = SQLAlchemy()
 
 from .admin import AdminModel
+from .admin_audit_log import AdminAuditLogModel
 from .admin_roles import AdminRoleModel
 from .bank_account import BankAccountModel
 from .beneficiary import BeneficiaryModel

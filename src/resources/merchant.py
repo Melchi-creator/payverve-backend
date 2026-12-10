@@ -14,7 +14,7 @@ from sqlalchemy.exc import (DataError, DisconnectionError, IntegrityError,
 
 from ..models import (ChargeModel, KYCModel, MerchantModel, UserModel,
                       VirtualAccountNumberModel, db)
-from ..services import checkout
+from ..services import account_health, checkout
 from ..services.registration import RegistrationError
 
 
@@ -335,6 +335,41 @@ class MerchantDashboardResource(Resource):
                 'code': 500,
                 'status_message': 'database error',
                 'message': 'could not fetch onboarding status'
+            }), 500
+
+    @staticmethod
+    def receiving():
+        """Whether other banks can pay into the owner's account number.
+
+        Runs the name enquiry a paying bank would (cached for a while), so
+        an owner whose account BellBank marked KYC-incomplete hears it from
+        the dashboard instead of from a customer whose transfer failed.
+        Only ever the signed-in owner's own account.
+        """
+        try:
+            user_id = request.current_user['sub']
+            account = VirtualAccountNumberModel.query.filter_by(
+                user_id=user_id, is_active=True).first()
+
+            if not account:
+                return jsonify({
+                    'code': 200, 'status_message': 'success',
+                    'data': {'status': 'no_account'}}), 200
+
+            result = account_health.check_receiving(account.account_number)
+            data = {'status': result['status'],
+                    'account_number': account.account_number,
+                    'bank_name': account.account_bank_name,
+                    'checked_at': result.get('checked_at')}
+
+            return jsonify({'code': 200, 'status_message': 'success',
+                            'data': data}), 200
+
+        except _DB_ERRORS:
+            return jsonify({
+                'code': 500,
+                'status_message': 'database error',
+                'message': 'could not check your account'
             }), 500
 
     @staticmethod
