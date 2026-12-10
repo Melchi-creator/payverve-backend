@@ -3,13 +3,17 @@ src/resources/merchant.py
 
 Registering a shop and issuing its keys.
 """
+from datetime import datetime
+
 from flask import jsonify, request
 from flask_restful import Resource
+from sqlalchemy import and_, func, or_
 from sqlalchemy.exc import (DataError, DisconnectionError, IntegrityError,
                             InternalError, OperationalError, ProgrammingError,
                             SQLAlchemyError)
 
-from ..models import MerchantModel, UserModel, db
+from ..models import (ChargeModel, KYCModel, MerchantModel, UserModel,
+                      VirtualAccountNumberModel, db)
 from ..services import checkout
 from ..services.registration import RegistrationError
 
@@ -252,3 +256,171 @@ class MerchantSettingsResource(Resource):
 
         return _owner_change(action, 'webhook url updated',
                              'could not update the webhook url')
+
+
+_CHARGE_STATUSES = ('pending', 'paid', 'expired')
+_MAX_PER_PAGE = 100
+
+
+def _charge_status(charge):
+    """What the owner should see. A pending charge past its window is expired
+    even before anything has rewritten its row."""
+    return 'expired' if charge.is_expired() else charge.status
+
+
+def _iso(value):
+    return value.isoformat() if value else None
+
+
+class MerchantDashboardResource(Resource):
+    """ What the signed-in owner sees in the business dashboard """
+
+    @staticmethod
+    def onboarding():
+        """Every step between a new account and a shop that can be paid.
+
+        Answers for an owner with no shop yet too: the dashboard needs to know
+        which step to show next, and "no shop" is one of the steps.
+        """
+        try:
+            user_id = request.current_user['sub']
+            user = UserModel.query.filter_by(id=user_id).first()
+
+            if not user:
+                return jsonify({
+                    'code': 404,
+                    'status_message': 'not found',
+                    'message': 'no user account was found'
+                }), 404
+
+            kyc = KYCModel.query.filter_by(user_id=user.id).first()
+            merchant = MerchantModel.query.filter_by(
+                user_id=user.id, is_active=True).first()
+            account = VirtualAccountNumberModel.query.filter_by(
+                user_id=user.id, is_active=True).first()
+
+            kyc_data = {
+                'tier': kyc.tier if kyc else 0,
+                'bvn_present': bool(kyc and kyc.bvn_present),
+                'nin_present': bool(kyc and kyc.nin_present),
+                'address_present': bool(kyc and kyc.address_present),
+            }
+            kyc_complete = (kyc_data['bvn_present'] and kyc_data['nin_present']
+                            and kyc_data['address_present'])
+
+            return jsonify({
+                'code': 200,
+                'status_message': 'success',
+                'data': {
+                    'user_id': str(user.id),
+                    'first_name': user.first_name,
+                    'last_name': user.last_name,
+                    'email_address': user.email_address,
+                    'email_verified': bool(user.email_verified),
+                    # Whether one is set, never anything about the pin itself.
+                    'transaction_pin_set': bool(user.transaction_pin),
+                    'kyc': kyc_data,
+                    'kyc_complete': bool(kyc_complete),
+                    'settlement_account_ready': account is not None,
+                    'merchant_created': merchant is not None,
+                    'business_name': merchant.business_name if merchant
+                    else None,
+                    'ready_to_accept_payments': bool(
+                        merchant and account and user.transaction_pin),
+                }
+            }), 200
+
+        except _DB_ERRORS:
+            return jsonify({
+                'code': 500,
+                'status_message': 'database error',
+                'message': 'could not fetch onboarding status'
+            }), 500
+
+    @staticmethod
+    def charges():
+        """The owner's charges, newest first, one page at a time.
+
+        Query: status (pending|paid|expired), page (from 1), per_page (<=100).
+        Only ever the signed-in owner's shop: there is no merchant id to pass.
+        """
+        try:
+            user, merchant, refused = _owner_and_merchant()
+
+            if refused:
+                return refused
+
+            status = (request.args.get('status') or '').strip().lower()
+            if status and status not in _CHARGE_STATUSES:
+                return jsonify({
+                    'code': 400,
+                    'status_message': 'bad request',
+                    'message': 'status must be pending, paid or expired'
+                }), 400
+
+            try:
+                page = max(1, int(request.args.get('page', 1)))
+                per_page = min(_MAX_PER_PAGE,
+                               max(1, int(request.args.get('per_page', 20))))
+            except ValueError:
+                return jsonify({
+                    'code': 400,
+                    'status_message': 'bad request',
+                    'message': 'page and per_page must be whole numbers'
+                }), 400
+
+            now = datetime.now()
+            query = ChargeModel.query.filter_by(merchant_id=merchant.id)
+
+            # Expiry is decided by the clock, not only by the stored status,
+            # so the filter has to ask the same question _charge_status does.
+            if status == 'paid':
+                query = query.filter(ChargeModel.status == 'paid')
+            elif status == 'pending':
+                query = query.filter(ChargeModel.status == 'pending',
+                                     ChargeModel.expires_at > now)
+            elif status == 'expired':
+                query = query.filter(or_(
+                    ChargeModel.status == 'expired',
+                    and_(ChargeModel.status == 'pending',
+                         ChargeModel.expires_at <= now)))
+
+            total = query.count()
+            rows = (query.order_by(ChargeModel.created_at.desc())
+                    .offset((page - 1) * per_page).limit(per_page).all())
+
+            paid = ChargeModel.query.filter_by(
+                merchant_id=merchant.id, status='paid')
+            paid_total = paid.with_entities(
+                func.coalesce(func.sum(ChargeModel.amount), 0)).scalar()
+
+            return jsonify({
+                'code': 200,
+                'status_message': 'success',
+                'data': {
+                    'charges': [{
+                        'reference': c.reference,
+                        'amount': str(c.amount),
+                        'currency': c.currency_ticker,
+                        'status': _charge_status(c),
+                        'method': c.method,
+                        'created_at': _iso(c.created_at),
+                        'paid_at': _iso(c.paid_at),
+                        'expires_at': _iso(c.expires_at),
+                    } for c in rows],
+                    'page': page,
+                    'per_page': per_page,
+                    'total': total,
+                    'summary': {
+                        'paid_count': paid.count(),
+                        'paid_amount': str(paid_total),
+                    },
+                }
+            }), 200
+
+        except _DB_ERRORS:
+            return jsonify({
+                'code': 500,
+                'status_message': 'database error',
+                'message': 'could not fetch charges'
+            }), 500
