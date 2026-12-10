@@ -29,7 +29,7 @@ from ..middlewares import MailtrapHelper
 from ..models import CurrencyModel, UserModel, WalletModel, db
 from ..services import registration, virtual_account
 from ..models.token_verification import TokenVerificationModel
-from ..utilities import Cryptographer, parse_params, run_detached
+from ..utilities import Cryptographer, parse_params, pin_digits, run_detached
 from ..value_object import EmailCheck, MinimumBalance, MobileNumberCheck, PasswordValidation, UsernameCheck
 
 
@@ -1017,7 +1017,7 @@ class UserResource(Resource):
 
     @staticmethod
     @parse_params(
-        Argument("auth_pin", location="json", required=True, type=int),
+        Argument("auth_pin", location="json", required=True, type=pin_digits),
     )
     def user_create_auth_pin(auth_pin, id=None):
         """ this method is used to create the auth pin of a user """
@@ -1036,7 +1036,7 @@ class UserResource(Resource):
                     'message': 'auth pin must be a 6 digit number'
                 }), 400
 
-            if not isinstance(auth_pin, int):
+            if not isinstance(auth_pin, str) or not auth_pin.isdigit():
                 return jsonify({
                     'code': 400,
                     'status_message': 'bad request',
@@ -1054,7 +1054,7 @@ class UserResource(Resource):
 
             auth_pin = str(auth_pin)
 
-            user.set_auth_pin(auth_pin)
+            user.set_auth_pin(str(auth_pin))
             user.save()
 
             NotificationResource.store_nofication(
@@ -1106,8 +1106,8 @@ class UserResource(Resource):
 
     @staticmethod
     @parse_params(
-        Argument("old_auth_pin", location="json", required=True, type=int),
-        Argument("auth_pin", location="json", required=True, type=int),
+        Argument("old_auth_pin", location="json", required=True, type=pin_digits),
+        Argument("auth_pin", location="json", required=True, type=pin_digits),
     )
     def user_change_auth_pin(old_auth_pin, auth_pin, id=None):
         """ this method is used to change the auth pin of a user """
@@ -1133,14 +1133,14 @@ class UserResource(Resource):
                     'message': 'auth pin must be a 6 digit number'
                 }), 400
 
-            if not isinstance(old_auth_pin, int):
+            if not isinstance(old_auth_pin, str) or not old_auth_pin.isdigit():
                 return jsonify({
                     'code': 400,
                     'status_message': 'bad request',
                     'message': 'old auth pin must be a number'
                 }), 400
 
-            if not isinstance(auth_pin, int):
+            if not isinstance(auth_pin, str) or not auth_pin.isdigit():
                 return jsonify({
                     'code': 400,
                     'status_message': 'bad request',
@@ -1181,7 +1181,7 @@ class UserResource(Resource):
 
             auth_pin = str(auth_pin)
 
-            user.set_auth_pin(auth_pin)
+            user.set_auth_pin(str(auth_pin))
             user.save()
 
             NotificationResource.store_nofication(
@@ -1233,7 +1233,7 @@ class UserResource(Resource):
 
     @staticmethod
     @parse_params(
-        Argument("transaction_pin", location="json", required=True, type=int),
+        Argument("transaction_pin", location="json", required=True, type=pin_digits),
     )
     def user_create_transaction_pin(transaction_pin, id=None):
         """ this method is used to create the transaction_pin of a user """
@@ -1253,7 +1253,7 @@ class UserResource(Resource):
                     'message': 'transaction pin must be a 4 digit number'
                 }), 400
 
-            if not isinstance(transaction_pin, int):
+            if not isinstance(transaction_pin, str) or not transaction_pin.isdigit():
                 return jsonify({
                     'code': 400,
                     'status_message': 'bad request',
@@ -1322,8 +1322,8 @@ class UserResource(Resource):
     @staticmethod
     @parse_params(
         Argument("old_transaction_pin", location="json",
-                 required=True, type=int),
-        Argument("transaction_pin", location="json", required=True, type=int),
+                 required=True, type=pin_digits),
+        Argument("transaction_pin", location="json", required=True, type=pin_digits),
     )
     def user_change_transaction_pin(old_transaction_pin, transaction_pin, id=None):
         """ this method is used to change the transaction_pin of a user """
@@ -1350,14 +1350,14 @@ class UserResource(Resource):
                     'message': 'transaction pin must be a 4 digit number'
                 }), 400
 
-            if not isinstance(old_transaction_pin, int):
+            if not isinstance(old_transaction_pin, str) or not old_transaction_pin.isdigit():
                 return jsonify({
                     'code': 400,
                     'status_message': 'bad request',
                     'message': 'old transaction pin must be a number'
                 }), 400
 
-            if not isinstance(transaction_pin, int):
+            if not isinstance(transaction_pin, str) or not transaction_pin.isdigit():
                 return jsonify({
                     'code': 400,
                     'status_message': 'bad request',
@@ -1449,7 +1449,7 @@ class UserResource(Resource):
 
     @staticmethod
     @parse_params(
-        Argument("transaction_pin", location="json", required=True, type=int),
+        Argument("transaction_pin", location="json", required=True, type=pin_digits),
     )
     def confirm_transaction_pin(transaction_pin, id=None):
         """  """
@@ -1469,7 +1469,7 @@ class UserResource(Resource):
                     'message': 'transaction pin must be a 4 digit number'
                 }), 400
 
-            if not isinstance(transaction_pin, int):
+            if not isinstance(transaction_pin, str) or not transaction_pin.isdigit():
                 return jsonify({
                     'code': 400,
                     'status_message': 'bad request',
@@ -1545,7 +1545,7 @@ class UserResource(Resource):
 
     @staticmethod
     @parse_params(
-        Argument("auth_pin", location="json", required=True, type=int),
+        Argument("auth_pin", location="json", required=True, type=pin_digits),
     )
     def confirm_auth_pin(auth_pin, id=None):
         """  """
@@ -1564,7 +1564,7 @@ class UserResource(Resource):
                     'message': 'auth pin must be a 6 digit number'
                 }), 400
 
-            if not isinstance(auth_pin, int):
+            if not isinstance(auth_pin, str) or not auth_pin.isdigit():
                 return jsonify({
                     'code': 400,
                     'status_message': 'bad request',
