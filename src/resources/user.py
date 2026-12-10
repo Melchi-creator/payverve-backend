@@ -280,7 +280,7 @@ class UserResource(Resource):
                     config.mailtrap_payverve_eva_email,
                     '/send',
                     recipient,
-                    f"Welcome to Payverve, {new_user.first_name} – Your Boardless Journey Starts Here 🌱",
+                    f"Welcome to Payverve, {new_user.first_name} – Your Borderless Journey Starts Here 🌱",
                     welcome_html,
                 )
             except Exception as e:
