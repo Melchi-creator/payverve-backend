@@ -171,6 +171,10 @@ flutterwave_secret_hash = get_config('FLUTTERWAVE_SECRET_HASH')
 flutterwave_client_id = get_config('FLUTTERWAVE_CLIENT_ID')
 flutterwave_file_encryption = get_config('FLUTTERWAVE_FILE_ENCRYPTION')
 flutterwave_auth_url = get_config('FLUTTERWAVE_AUTH_URL')
+# Refuse password resets that send only the code. Turn on once every app sends
+# email_address with it; until then those requests are rate-limited instead.
+password_reset_require_email = get_config(
+    'PASSWORD_RESET_REQUIRE_EMAIL', 'false').lower() == 'true'
 skip_flw_verification_for_testing = get_config('SKIP_FLW_VERIFICATION_FOR_TESTING', 'false').lower() == 'true'
 
 firebase_service_account_path = "firebase-service-account.json"
