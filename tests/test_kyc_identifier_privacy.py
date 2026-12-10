@@ -170,6 +170,34 @@ def main():
         check('  message does not confirm it is registered',
               'already' in message, False)
 
+        # A BVN the provider has no record of is refused before anything is
+        # stored or sent to the bank.
+        import src.resources.kyc as kyc_module
+        from src.middlewares.identity_helper import BvnCheck
+        real_verify = kyc_module.verify_bvn_identity
+        kyc_module.verify_bvn_identity = lambda *a, **k: BvnCheck(
+            checked=True, ok=False, reason='not found', not_found=True)
+        try:
+            typo = make_user('typo')
+            db.session.add(KYCModel(user_id=typo.id, tier=0,
+                                    full_name_present=True,
+                                    phone_number_present=True))
+            db.session.commit()
+            with app.test_request_context(json={'bvn': '12345678901'}):
+                request.current_user = {'sub': str(typo.id), 'jti': 'x'}
+                result = KYCResource.update(id=typo.id, bvn='12345678901',
+                                            selfie=None, nin=None,
+                                            address=None)
+            check('an unknown bvn is refused', status_of(result), 400)
+            check("  saying it couldn't be found",
+                  "couldn't find that bvn" in (
+                      body_of(result).get('message') or ''), True)
+            stored = KYCModel.query.filter_by(user_id=typo.id).first()
+            check('  and nothing is stored', (stored.bvn, stored.bvn_present),
+                  (None, False))
+        finally:
+            kyc_module.verify_bvn_identity = real_verify
+
     print()
     if _failures:
         print(f'{len(_failures)} FAILED: ' + ', '.join(_failures))

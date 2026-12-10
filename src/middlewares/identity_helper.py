@@ -50,20 +50,30 @@ class BvnCheck:
     """The outcome of a BVN lookup.
 
     `checked` says whether a provider actually answered. False means no
-    verification happened -- not configured, unreachable, or the BVN was not
-    found -- and the caller must decide what to do, rather than reading
-    `ok` as a pass.
+    verification happened -- not configured or unreachable -- and the caller
+    must decide what to do, rather than reading `ok` as a pass.
+
+    `not_found` means the provider answered and holds no record for that BVN:
+    a mistyped or invented number. That is a definite answer, not an outage,
+    so it is checked=True and ok=False.
     """
 
-    def __init__(self, checked, ok=True, mismatches=None, reason=None):
+    def __init__(self, checked, ok=True, mismatches=None, reason=None,
+                 not_found=False):
         self.checked = checked
         self.ok = ok
         self.mismatches = mismatches or []
         self.reason = reason
+        self.not_found = not_found
 
     def __repr__(self):
         return (f'BvnCheck(checked={self.checked}, ok={self.ok}, '
-                f'mismatches={self.mismatches})')
+                f'mismatches={self.mismatches}, not_found={self.not_found})')
+
+
+# lookup_bvn's answer when the provider says the BVN does not exist, as
+# distinct from None (no answer at all).
+BVN_NOT_FOUND = object()
 
 
 def is_configured():
@@ -114,11 +124,12 @@ def _first_present(record, *names):
 
 
 def lookup_bvn(bvn):
-    """The identity the provider holds against this BVN, or None.
+    """The identity the provider holds against this BVN.
 
     Returns a dict with first_name, last_name, middle_name, date_of_birth and
-    gender, normalised. Never raises: a provider outage must not take the KYC
-    endpoint down with it.
+    gender, normalised; BVN_NOT_FOUND when the provider says no such BVN
+    exists; or None when there was no usable answer. Never raises: a provider
+    outage must not take the KYC endpoint down with it.
     """
     if not is_configured():
         return None
@@ -137,6 +148,12 @@ def lookup_bvn(bvn):
                 'accept': 'application/json',
             },
             timeout=IDENTITY_TIMEOUT)
+
+        # Dojah answers 404 {"error": "Invalid BVN"} for a number it holds no
+        # record of. That is an answer about the BVN, not an outage.
+        if response.status_code == 404:
+            print('[identity] bvn lookup: provider has no record of that bvn')
+            return BVN_NOT_FOUND
 
         if response.status_code != 200:
             # Deliberately does not log the bvn.
@@ -179,6 +196,10 @@ def verify_bvn_identity(bvn, first_name=None, last_name=None,
         return BvnCheck(checked=False, reason='not configured')
 
     record = lookup_bvn(bvn)
+
+    if record is BVN_NOT_FOUND:
+        return BvnCheck(checked=True, ok=False, reason='not found',
+                        not_found=True)
 
     if record is None:
         return BvnCheck(checked=False, reason='lookup unavailable')
