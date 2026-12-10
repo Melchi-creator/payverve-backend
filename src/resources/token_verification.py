@@ -16,8 +16,41 @@ import config
 from ..middlewares import MailtrapHelper
 from ..models import AdminModel, UserModel
 from ..models.token_verification import TokenVerificationModel
-from ..utilities import Cryptographer, parse_params
+from ..utilities import Cryptographer, hash_identifier, parse_params
 from ..value_object import EmailCheck, PasswordValidation
+
+
+# Password reset codes live apart from email verification codes, which also
+# use this table, so one can never be accepted as the other.
+RESET_CHANNEL = 'password_reset'
+# One row per wrong code, counted to cancel a reset that is being guessed.
+RESET_FAILURE_CHANNEL = 'password_reset_failure'
+# Wrong codes sent without an email address cannot be tied to an account, so
+# they are counted together under this contact.
+CODE_ONLY_CONTACT = '*code-only*'
+MAX_RESET_ATTEMPTS = 5
+MAX_CODE_ONLY_MISSES = 30
+CODE_ONLY_WINDOW = 900  # seconds
+
+
+def _reset_wrong_code():
+    return jsonify({
+        'code': 400,
+        'status_message': 'bad request',
+        'message': 'verification code does not match, try again'
+    }), 400
+
+
+def _record_reset_miss(contact):
+    # noinspection PyArgumentList
+    TokenVerificationModel(
+        channel=RESET_FAILURE_CHANNEL,
+        channel_contact=contact,
+        code_sent='',
+        expiration_time=0,
+        timestamp=datetime.now(),
+        status='failed',
+    ).save()
 
 
 class TokenVerification(Resource):
@@ -124,27 +157,34 @@ class TokenVerification(Resource):
 
             verification_code = str(secrets.randbelow(1000000)).zfill(6)
 
-            print("=" * 60)
-            print(f"EMAIL VERIFICATION CODE: {verification_code}")
-            print("=" * 60)
+            # Only the newest code for an account is good: retire the rest,
+            # so an older email cannot be used and guesses are not spread
+            # across several live codes.
+            TokenVerificationModel.query.filter_by(
+                channel=RESET_CHANNEL,
+                channel_contact=checked_user.email_address,
+                status='pending',
+            ).update({'status': 'expired'})
 
+            # The code is never printed: in production that put a live reset
+            # code in the logs, where anyone with log access could take over
+            # any account. Local development reads it from the email (or
+            # Mailtrap's sandbox) like everyone else.
             # noinspection PyArgumentList
             new_verification_code = TokenVerificationModel(
-                channel='email',
-                channel_contact=email_address,
+                channel=RESET_CHANNEL,
+                channel_contact=checked_user.email_address,
                 code_sent=Cryptographer.encrypt(verification_code),
                 expiration_time=900,
                 timestamp=datetime.now(),
                 status='pending'
             )
 
-            print("=" * 60)
-            print(f"EMAIL VERIFICATION CODE: {new_verification_code}")
-            print("=" * 60)
-
             new_verification_code.save()
 
-            checked_user.password_reset_code = verification_code
+            # A keyed hash, not the code: the column is only for finding the
+            # account when an older app sends the code without the email.
+            checked_user.password_reset_code = hash_identifier(verification_code)
             checked_user.save()
 
             expiry_time = new_verification_code.timestamp + \
@@ -219,25 +259,25 @@ class TokenVerification(Resource):
     @parse_params(
         Argument("password", location="json", required=True),
         Argument("verification_code", location="json", required=True),
+        Argument("email_address", location="json", required=False),
     )
-    def verify_password_reset(password, verification_code):
-        """ """
+    def verify_password_reset(password, verification_code, email_address=None):
+        """Set a new password from the code emailed by request_password_reset.
+
+        Send email_address with the code. The account is found by its email
+        and that reset accepts MAX_RESET_ATTEMPTS wrong codes before it is
+        cancelled, so a code cannot be guessed. Without an email (apps built
+        before this change) the account is found by the code itself; those
+        guesses are capped across the whole service instead, and the path is
+        refused outright once PASSWORD_RESET_REQUIRE_EMAIL is true.
+        """
 
         try:
+            verification_code = str(verification_code or '').strip()
+            email_address = str(email_address or '').strip() or None
 
-            if not verification_code:
-                return jsonify({
-                    "code": 401,
-                    'status_message': "Verification code is missing",
-                    'message': "Verification code not found in request"
-                }), 401
-
-            if len(verification_code) != 6:
-                return jsonify({
-                    'code': 400,
-                    'status_message': 'bad request',
-                    'message': 'verification code must be 6 digits'
-                }), 400
+            if len(verification_code) != 6 or not verification_code.isdigit():
+                return _reset_wrong_code()
 
             if not password:
                 return jsonify({
@@ -248,69 +288,53 @@ class TokenVerification(Resource):
 
             PasswordValidation(password)
 
-            checked_user = None
-            checked_customer = UserModel.query.filter_by(
-                password_reset_code=verification_code).first()
-
-            if checked_customer:
-                checked_user = checked_customer
-
-            checked_admin = AdminModel.query.filter_by(
-                password_reset_code=verification_code).first()
-
-            if checked_admin:
-                checked_user = checked_admin
-
-            if not checked_user:
-                return jsonify({
-                    "code": 404,
-                    'status_message': "not found",
-                    'message': "no current request for a password reset or inccorrect verification code"
-                }), 404
-
-            if not checked_user.email_verified:
-                return jsonify({
-                    "code": 403,
-                    'status_message': "forbidden",
-                    'message': "User is not verified"
-                }), 403
-
-            if not checked_user.account_active:
-                return jsonify({
-                    "code": 403,
-                    'status_message': "forbidden",
-                    'message': "Your account is not active"
-                }), 403
-
-            if checked_user.deleted:
-                return jsonify({
-                    "code": 403,
-                    'status_message': "forbidden",
-                    'message': "Your account has been deleted"
-                }), 403
-
-            confirmation = TokenVerificationModel.query.filter_by(
-                channel="email",
-                channel_contact=checked_user.email_address,
-            ).order_by(TokenVerificationModel.created_at.desc()).first()
-
-            if not confirmation:
-                return jsonify({
-                    'code': 404,
-                    'status_message': 'not found',
-                    'message': 'verification code not found'
-                }), 400
-
-            confirmation_code = confirmation.code_sent
-            decrypt_confirmation_code = Cryptographer.decrypt(
-                confirmation_code)
-
-            if not compare_digest(decrypt_confirmation_code, verification_code):
+            if email_address:
+                checked_user = (
+                    UserModel.query.filter_by(email_address=email_address).first()
+                    or AdminModel.query.filter_by(email_address=email_address).first())
+            elif config.password_reset_require_email:
                 return jsonify({
                     'code': 400,
                     'status_message': 'bad request',
-                    'message': 'verification code does not match, try again'
+                    'message': 'email_address is required with the verification code'
                 }), 400
+            else:
+                since = datetime.now() - timedelta(seconds=CODE_ONLY_WINDOW)
+                recent_misses = TokenVerificationModel.query.filter(
+                    TokenVerificationModel.channel == RESET_FAILURE_CHANNEL,
+                    TokenVerificationModel.channel_contact == CODE_ONLY_CONTACT,
+                    TokenVerificationModel.timestamp >= since,
+                ).count()
+                if recent_misses >= MAX_CODE_ONLY_MISSES:
+                    return jsonify({
+                        'code': 429,
+                        'status_message': 'too many requests',
+                        'message': 'too many incorrect codes, please try again later'
+                    }), 429
+
+                code_hash = hash_identifier(verification_code)
+                checked_user = (
+                    UserModel.query.filter_by(password_reset_code=code_hash).first()
+                    or AdminModel.query.filter_by(password_reset_code=code_hash).first())
+                if not checked_user:
+                    _record_reset_miss(CODE_ONLY_CONTACT)
+                    return _reset_wrong_code()
+
+            if not checked_user or checked_user.deleted \
+                    or not checked_user.email_verified \
+                    or not checked_user.account_active:
+                # One answer for every account that cannot reset, so this
+                # endpoint does not reveal which emails are registered.
+                return _reset_wrong_code()
+
+            confirmation = TokenVerificationModel.query.filter_by(
+                channel=RESET_CHANNEL,
+                channel_contact=checked_user.email_address,
+                status='pending',
+            ).order_by(TokenVerificationModel.created_at.desc()).first()
+
+            if not confirmation:
+                return _reset_wrong_code()
 
             expected_expiry = confirmation.timestamp + \
                 timedelta(seconds=confirmation.expiration_time)
@@ -318,19 +342,32 @@ class TokenVerification(Resource):
             if expected_expiry < datetime.now():
                 confirmation.status = 'expired'
                 confirmation.save()
-
                 return jsonify({
                     'code': 403,
                     'status_message': 'forbidden',
                     'message': 'this code has expired'
                 }), 403
 
-            if confirmation.status == "verified":
-                return jsonify({
-                    'code': 400,
-                    'status_message': 'bad request',
-                    'message': 'this code has been verified'
-                }), 400
+            sent = Cryptographer.decrypt(confirmation.code_sent)
+
+            if not compare_digest(sent, verification_code):
+                _record_reset_miss(checked_user.email_address)
+                misses = TokenVerificationModel.query.filter(
+                    TokenVerificationModel.channel == RESET_FAILURE_CHANNEL,
+                    TokenVerificationModel.channel_contact == checked_user.email_address,
+                    TokenVerificationModel.timestamp >= confirmation.timestamp,
+                ).count()
+                if misses >= MAX_RESET_ATTEMPTS:
+                    confirmation.status = 'expired'
+                    confirmation.save()
+                    checked_user.password_reset_code = None
+                    checked_user.save()
+                    return jsonify({
+                        'code': 403,
+                        'status_message': 'forbidden',
+                        'message': 'too many incorrect codes, this code has expired'
+                    }), 403
+                return _reset_wrong_code()
 
             confirmation.status = 'verified'
             confirmation.save()
