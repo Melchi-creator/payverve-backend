@@ -18,6 +18,8 @@ from datetime import date
 import src.resources  # noqa: F401  (import order: resources before middlewares)
 from src.middlewares import identity_helper as ih
 
+LOOKUP = ih.lookup_bvn  # the real one, before tests swap in fakes
+
 _failures = []
 
 
@@ -100,6 +102,47 @@ def main():
               if any(v.lower() in str(m).lower() for m in r.mismatches)]
     check('mismatches name fields only, never held values', leaked, [])
     check('  and all four are reported', len(r.mismatches), 4)
+
+    # A BVN the provider has no record of is a definite "no", not an outage.
+    ih.lookup_bvn = lambda bvn: ih.BVN_NOT_FOUND
+    r = ih.verify_bvn_identity('12345678901', first_name='Ogonnaya',
+                               last_name='Aja')
+    check('an unknown BVN is reported as not found', r.not_found, True)
+    check('  and as checked, not skipped', r.checked, True)
+    check('  and not ok', r.ok, False)
+
+    # How lookup_bvn reads the provider's HTTP answers.
+    import requests as _requests
+    real_get = _requests.get
+    real_lookup = LOOKUP
+
+    class _Resp:
+        def __init__(self, status, body):
+            self.status_code = status
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    ih.lookup_bvn = real_lookup
+    try:
+        _requests.get = lambda *a, **k: _Resp(404, {'error': 'Invalid BVN'})
+        check('HTTP 404 "Invalid BVN" means not found',
+              ih.lookup_bvn('12345678901') is ih.BVN_NOT_FOUND, True)
+        _requests.get = lambda *a, **k: _Resp(500, {'error': 'boom'})
+        check('HTTP 500 means no answer, not "not found"',
+              ih.lookup_bvn('12345678901'), None)
+        r = ih.verify_bvn_identity('12345678901', first_name='Ogonnaya')
+        check('  so an outage still skips the check', (r.checked, r.not_found),
+              (False, False))
+
+        def _down(*a, **k):
+            raise _requests.ConnectionError('unreachable')
+        _requests.get = _down
+        check('a connection failure means no answer',
+              ih.lookup_bvn('12345678901'), None)
+    finally:
+        _requests.get = real_get
 
     print()
     if _failures:

@@ -371,6 +371,17 @@ class KYCResource(Resource):
                     date_of_birth=owner.date_of_birth if owner else None,
                     gender=owner.gender if owner else None)
 
+                if identity.not_found:
+                    # A mistyped or invented BVN. Sending it on would have
+                    # BellBank create a client that can never be paid.
+                    return jsonify({
+                        'code': 400,
+                        'status_message': 'bad request',
+                        'message': "we couldn't find that bvn, check the "
+                                   'number and try again',
+                        'data': {'mismatched_fields': ['bvn']}
+                    }), 400
+
                 if identity.checked and not identity.ok:
                     # Names the fields that disagree and never the values
                     # held against the bvn: returning those would make
