@@ -239,6 +239,10 @@ if bellbank_sandbox:
 # skipped and KYC accepts whatever was typed, which is how one account
 # reached BellBank with a wrong gender and a date of birth sixteen years
 # out. Set them before onboarding real customers.
+# 'idcheck' or 'dojah'; both adapters live in src/middlewares/identity_helper.py.
+identity_provider = get_config('IDENTITY_PROVIDER', 'idcheck')
+idcheck_api_key = get_config('IDCHECK_API_KEY', '')
+idcheck_base_url = get_config('IDCHECK_BASE_URL', 'https://api.idcheck.ng')
 dojah_app_id = get_config('DOJAH_APP_ID', '')
 dojah_secret_key = get_config('DOJAH_SECRET_KEY', '')
 dojah_base_url = get_config('DOJAH_BASE_URL', 'https://api.dojah.io')
