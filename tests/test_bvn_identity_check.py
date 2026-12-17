@@ -111,9 +111,13 @@ def main():
     check('  and as checked, not skipped', r.checked, True)
     check('  and not ok', r.ok, False)
 
-    # How lookup_bvn reads the provider's HTTP answers.
+    # How lookup_bvn reads Dojah's HTTP answers.
+    import config as _config
     import requests as _requests
     real_get = _requests.get
+    real_post = _requests.post
+    real_provider = getattr(_config, 'identity_provider', None)
+    _config.identity_provider = 'dojah'
     real_lookup = LOOKUP
 
     class _Resp:
@@ -143,6 +147,75 @@ def main():
               ih.lookup_bvn('12345678901'), None)
     finally:
         _requests.get = real_get
+
+    # How lookup_bvn reads IDCheck's HTTP answers. IDCheck is POST with the
+    # key as a Bearer token -- not the `apiKey` header its docs describe.
+    _config.identity_provider = 'idcheck'
+    seen = {}
+
+    def _post(answer):
+        def fake(url, json=None, headers=None, **k):
+            seen.update(url=url, json=json, headers=headers)
+            return answer
+        return fake
+
+    try:
+        _config.idcheck_api_key = 'test-key'
+        _config.idcheck_base_url = 'https://api.idcheck.ng'
+        # Shapes below are copied from real sandbox answers (Dec 2026).
+        _requests.post = _post(_Resp(200, {'success': True, 'error': None,
+            'data': {'verdict': 'MATCH', 'api_type': 'bvn.advance',
+                     'environment': 'sandbox',
+                     'data': {'bvn': '22222222222', 'first_name': 'Ogonnaya',
+                              'last_name': 'Aja', 'middle_name': 'Edward',
+                              'date_of_birth': '1984-04-04',
+                              'gender': 'MALE'}}}))
+        rec = ih.lookup_bvn('22222222222')
+        check('idcheck: record is read from data.data', rec,
+              {**HELD, 'first_name': 'Ogonnaya', 'last_name': 'Aja',
+               'middle_name': 'Edward'})
+        check('  sent to the bvn/advance endpoint', seen['url'],
+              'https://api.idcheck.ng/v1/identity/bvn/advance')
+        check('  as a json body', seen['json'], {'bvn': '22222222222'})
+        check('  with a Bearer key', seen['headers'].get('Authorization'),
+              'Bearer test-key')
+        check('  and an Idempotency-Key',
+              bool(seen['headers'].get('Idempotency-Key')), True)
+
+        _requests.post = _post(_Resp(200, {'success': True, 'error': None,
+            'data': {'verdict': 'MISMATCH', 'api_type': 'bvn.advance'}}))
+        check('idcheck: verdict MISMATCH with no record means not found',
+              ih.lookup_bvn('00000000000') is ih.BVN_NOT_FOUND, True)
+
+        _requests.post = _post(_Resp(404, {'success': False, 'data': None,
+            'error': {'code': 'SYS_003', 'name': 'NotFound',
+                      'message': 'No handler for POST /v1/x'}}))
+        check('idcheck: an unknown ROUTE is not "bvn not found"',
+              ih.lookup_bvn('12345678901'), None)
+
+        _requests.post = _post(_Resp(404, {'success': False, 'data': None,
+            'error': {'code': 'VER_001', 'name': 'RecordNotFound'}}))
+        check('idcheck: a VER_ not-found error means not found',
+              ih.lookup_bvn('12345678901') is ih.BVN_NOT_FOUND, True)
+
+        _requests.post = _post(_Resp(401, {'success': False, 'data': None,
+            'error': {'code': 'AUTH_001', 'name': 'InvalidApiKey'}}))
+        check('idcheck: a bad key means no answer, not "not found"',
+              ih.lookup_bvn('12345678901'), None)
+
+        _requests.post = _post(_Resp(200, {'success': True,
+            'data': {'verdict': 'MATCH'}}))
+        check('idcheck: MATCH without a record means no answer',
+              ih.lookup_bvn('12345678901'), None)
+
+        def _down(*a, **k):
+            raise _requests.ConnectionError('unreachable')
+        _requests.post = _down
+        check('idcheck: a connection failure means no answer',
+              ih.lookup_bvn('12345678901'), None)
+    finally:
+        _requests.post = real_post
+        _config.identity_provider = real_provider
 
     print()
     if _failures:

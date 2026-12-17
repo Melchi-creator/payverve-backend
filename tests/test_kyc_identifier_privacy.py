@@ -159,10 +159,22 @@ def main():
                                 phone_number_present=True))
         db.session.commit()
 
-        with app.test_request_context(json={'bvn': MY_BVN}):
-            request.current_user = {'sub': str(fresh.id), 'jti': 'x'}
-            result = KYCResource.update(id=fresh.id, bvn=MY_BVN, selfie=None,
-                                        nin=None, address=None)
+        # The identity check is stubbed to a pass: this is about the duplicate
+        # rule, and with a provider key configured a real lookup would answer
+        # for a made-up person and stop the request before it got there.
+        import src.resources.kyc as kyc_module
+        from src.middlewares.identity_helper import BvnCheck
+        real_verify = kyc_module.verify_bvn_identity
+        kyc_module.verify_bvn_identity = lambda *a, **k: BvnCheck(
+            checked=True, ok=True)
+        try:
+            with app.test_request_context(json={'bvn': MY_BVN}):
+                request.current_user = {'sub': str(fresh.id), 'jti': 'x'}
+                result = KYCResource.update(id=fresh.id, bvn=MY_BVN,
+                                            selfie=None, nin=None,
+                                            address=None)
+        finally:
+            kyc_module.verify_bvn_identity = real_verify
         check('a bvn already on file is rejected', status_of(result), 409)
         # ...without confirming that it is registered, which would make this
         # endpoint an oracle for whether a given person banks here.
