@@ -8,7 +8,9 @@ was shown to the customer as theirs, and at a real bank it may well belong to
 somebody else.
 
 BellBank issues an account against a verified identity, so provisioning needs a
-BVN and an address -- which is a CBN requirement, not a BellBank quirk. A wallet
+BVN, a NIN and an address -- which is a CBN requirement, not a BellBank quirk.
+BellBank's API accepts a client without the NIN, but the account it issues then
+cannot receive transfers and cannot be repaired, so it is required here. A wallet
 therefore starts with no account number and is provisioned once those are known,
 either during registration when the client sends them or later from KYC.
 """
@@ -132,6 +134,18 @@ def provision_ngn_virtual_account(user, wallet, bvn, address, currency_id=None,
         raise RegistrationError(
             400, 'bad request',
             'an address is required to create your account number')
+
+    # Checked here, not only by callers: BellBank accepts a client without a
+    # NIN but holds it at accountTier null and refuses inbound transfers to it
+    # at name enquiry, and has no endpoint to add the NIN later -- the client
+    # has to be deleted and recreated. Registration already waited for one;
+    # KYC, wallet creation, GET /virtual-account-numbers and staff
+    # re-provisioning did not, so a record with a BVN and address but no NIN
+    # was provisioned into a permanently broken account.
+    if not nin:
+        raise RegistrationError(
+            400, 'bad request',
+            'a nin is required to create your account number')
 
     # Imported here, not at module scope: src.middlewares imports
     # src.resources, which imports src.middlewares back, so pulling it in at

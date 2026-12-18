@@ -88,6 +88,7 @@ import server  # noqa: E402  builds the Flask app and binds the database
 from src.models import (CurrencyModel, KYCModel, UserModel,  # noqa: E402
                         VirtualAccountNumberModel, WalletModel, db)
 from src.services import registration, virtual_account  # noqa: E402
+from src.utilities import decrypt_identifier  # noqa: E402
 
 
 def existing_account(wallet):
@@ -117,13 +118,20 @@ def is_bellbank(virtual_account):
 
 
 def kyc_details(user_id):
-    """The bvn and address BellBank needs, or (None, None)."""
+    """The bvn, nin and address BellBank needs, or (None, None, None).
+
+    bvn and nin are decrypted: the columns hold ciphertext since migration
+    c7a4e1b93d60, and this used to hand that ciphertext to BellBank as the
+    BVN. The NIN is required because BellBank issues an account without one
+    that can never receive a transfer (see services/virtual_account).
+    """
     kyc = KYCModel.query.filter_by(user_id=user_id).first()
 
-    if not kyc or not kyc.bvn or not kyc.address:
-        return None, None
+    if not kyc or not kyc.bvn or not kyc.nin or not kyc.address:
+        return None, None, None
 
-    return kyc.bvn, kyc.address
+    return (decrypt_identifier(kyc.bvn), decrypt_identifier(kyc.nin),
+            kyc.address)
 
 
 def kyc_gap(user_id):
@@ -134,6 +142,7 @@ def kyc_gap(user_id):
         return 'no kyc record at all'
 
     missing = [name for name, value in (('bvn', kyc.bvn),
+                                        ('nin', kyc.nin),
                                         ('address', kyc.address))
                if not value]
 
@@ -213,9 +222,9 @@ def main():
                       f'through the BellBank webhook')
                 continue
 
-            bvn, address = kyc_details(wallet.user_id)
+            bvn, nin, address = kyc_details(wallet.user_id)
 
-            if not bvn or not address:
+            if not bvn or not nin or not address:
                 tally['waiting on kyc'] += 1
                 print(f'  WAIT    {who}: {kyc_gap(wallet.user_id)}')
                 continue
@@ -228,7 +237,7 @@ def main():
 
             try:
                 virtual_account.provision_ngn_virtual_account(
-                    user, wallet, bvn, address, ngn.id)
+                    user, wallet, bvn, address, ngn.id, nin=nin)
                 db.session.commit()
 
                 issued = existing_account(wallet)
