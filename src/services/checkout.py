@@ -14,6 +14,14 @@ Two ways to pay a charge:
             when BellBank's collection webhook credits the merchant, which is
             matched back to the charge by amount and window.
 
+TEST MODE
+---------
+Every shop can hold a second, separate set of keys (pk_test_/sk_test_) with its
+own webhook URL and secret. A charge made with the test secret key has
+livemode False: no real transfer is ever matched to it, it cannot be paid from
+a wallet, and it is settled only by simulate_payment. Live keys are always
+sk_live_, test keys always sk_test_, whichever server issued them.
+
 Functions here stage work in the session and do not commit, matching
 services/registration.py: the caller owns the transaction.
 """
@@ -37,41 +45,53 @@ PUBLIC_KEY_PREFIX = 'pk'
 SECRET_KEY_PREFIX = 'sk'
 
 
-def _key(prefix):
-    """A key with an obvious prefix, so a leaked one is recognisable on sight."""
-    mode = 'test' if _is_test_mode() else 'live'
+def _key(prefix, live):
+    """A key with an obvious prefix, so a leaked one is recognisable on sight.
+
+    The mode in the prefix is what the key does. It used to follow the server
+    that issued it (test on a dev machine, live in production), so a key
+    named sk_test_ could still charge real money.
+    """
+    mode = 'live' if live else 'test'
     return f'{prefix}_{mode}_{secrets.token_hex(24)}'
 
 
-def _is_test_mode():
-    import config
-    return bool(getattr(config, 'is_dev', False))
-
-
-def issue_keys():
-    """A fresh key pair.
+def issue_keys(live=True):
+    """A fresh key pair for one mode.
 
     Returns (public_key, secret_key, secret_key_hash, preview). The secret is
     returned to the caller once and must never be stored: only the hash is.
     """
-    public_key = _key(PUBLIC_KEY_PREFIX)
-    secret_key = _key(SECRET_KEY_PREFIX)
+    public_key = _key(PUBLIC_KEY_PREFIX, live)
+    secret_key = _key(SECRET_KEY_PREFIX, live)
     return (public_key, secret_key, hash_identifier(secret_key),
             secret_key[-4:])
 
 
 def merchant_for_secret(secret_key):
-    """The active merchant a secret key belongs to, or None.
+    """(merchant, livemode) for an active shop's secret key, or (None, None).
 
     Looked up by keyed hash: the plaintext secret is never in the database, so
-    a leaked dump cannot be used to charge on a merchant's behalf.
+    a leaked dump cannot be used to charge on a merchant's behalf. Which
+    column matched says the mode -- never the key's prefix, which anyone can
+    type.
     """
     if not secret_key:
-        return None
+        return None, None
 
-    return MerchantModel.query.filter_by(
-        secret_key_hash=hash_identifier(secret_key.strip()),
-        is_active=True).first()
+    digest = hash_identifier(secret_key.strip())
+
+    merchant = MerchantModel.query.filter_by(
+        secret_key_hash=digest, is_active=True).first()
+    if merchant:
+        return merchant, True
+
+    merchant = MerchantModel.query.filter_by(
+        test_secret_key_hash=digest, is_active=True).first()
+    if merchant:
+        return merchant, False
+
+    return None, None
 
 
 def stage_merchant(user, business_name, webhook_url=None):
@@ -91,7 +111,7 @@ def stage_merchant(user, business_name, webhook_url=None):
                                 'this account already has a merchant profile')
 
     webhook_url = clean_webhook_url(webhook_url)
-    public_key, secret_key, secret_hash, preview = issue_keys()
+    public_key, secret_key, secret_hash, preview = issue_keys(live=True)
 
     # Signs outgoing webhooks. Encrypted rather than hashed: we must recover
     # the plaintext to compute a signature, unlike the secret key, which we
@@ -110,6 +130,30 @@ def stage_merchant(user, business_name, webhook_url=None):
     )
     db.session.add(merchant)
     return merchant, secret_key, webhook_secret
+
+
+def stage_test_keys(merchant):
+    """Issue (or replace) the shop's test keys and test webhook secret.
+
+    Does not commit, and checks no pin: the caller does that, or is creating
+    the shop. Returns (test_public_key, test_secret_key, test_webhook_secret),
+    the only moment either secret exists in plaintext. A new test secret key
+    replaces the old one at once; the test public key is kept if it exists.
+    """
+    public_key, secret_key, secret_hash, preview = issue_keys(live=False)
+    merchant.test_public_key = merchant.test_public_key or public_key
+    merchant.test_secret_key_hash = secret_hash
+    merchant.test_secret_key_preview = preview
+    webhook_secret = _new_webhook_secret()
+    merchant.test_webhook_secret = encrypt_identifier(webhook_secret)
+    db.session.add(merchant)
+    return merchant.test_public_key, secret_key, webhook_secret
+
+
+def generate_test_keys(merchant, user, transaction_pin):
+    """Owner-requested test keys, behind the transaction pin. Does not commit."""
+    _check_owner_pin(user, transaction_pin)
+    return stage_test_keys(merchant)
 
 
 def _new_webhook_secret():
@@ -198,7 +242,7 @@ def _check_owner_pin(user, transaction_pin):
         raise RegistrationError(400, 'bad request', 'incorrect transaction pin')
 
 
-def rotate_secret_key(merchant, user, transaction_pin):
+def rotate_secret_key(merchant, user, transaction_pin, live=True):
     """Replace the shop's secret key. Does not commit.
 
     The old key stops working the moment this commits -- that is the point
@@ -207,14 +251,29 @@ def rotate_secret_key(merchant, user, transaction_pin):
     Returns the new secret, the only time it exists in plaintext.
     """
     _check_owner_pin(user, transaction_pin)
-    _, secret_key, secret_hash, preview = issue_keys()
+
+    if not live:
+        _require_test_keys(merchant)
+        _, secret_key, secret_hash, preview = issue_keys(live=False)
+        merchant.test_secret_key_hash = secret_hash
+        merchant.test_secret_key_preview = preview
+        db.session.add(merchant)
+        return secret_key
+
+    _, secret_key, secret_hash, preview = issue_keys(live=True)
     merchant.secret_key_hash = secret_hash
     merchant.secret_key_preview = preview
     db.session.add(merchant)
     return secret_key
 
 
-def rotate_webhook_secret(merchant, user, transaction_pin):
+def _require_test_keys(merchant):
+    if not merchant.test_secret_key_hash:
+        raise RegistrationError(409, 'conflict',
+                                'generate test keys first')
+
+
+def rotate_webhook_secret(merchant, user, transaction_pin, live=True):
     """Replace the secret webhooks are signed with. Does not commit.
 
     Deliveries are signed when sent, not when queued, so retries still
@@ -222,12 +281,19 @@ def rotate_webhook_secret(merchant, user, transaction_pin):
     """
     _check_owner_pin(user, transaction_pin)
     webhook_secret = _new_webhook_secret()
-    merchant.webhook_secret = encrypt_identifier(webhook_secret)
+
+    if live:
+        merchant.webhook_secret = encrypt_identifier(webhook_secret)
+    else:
+        _require_test_keys(merchant)
+        merchant.test_webhook_secret = encrypt_identifier(webhook_secret)
+
     db.session.add(merchant)
     return webhook_secret
 
 
-def update_webhook_url(merchant, user, transaction_pin, webhook_url):
+def update_webhook_url(merchant, user, transaction_pin, webhook_url,
+                       live=True):
     """Point payment events somewhere else, or nowhere. Does not commit.
 
     Events already queued keep the address they were queued with: an event
@@ -235,8 +301,20 @@ def update_webhook_url(merchant, user, transaction_pin, webhook_url):
     Returns a new webhook secret if the shop never had one, else None.
     """
     _check_owner_pin(user, transaction_pin)
-    merchant.webhook_url = clean_webhook_url(webhook_url)
     issued = None
+
+    if not live:
+        _require_test_keys(merchant)
+        merchant.test_webhook_url = clean_webhook_url(webhook_url)
+
+        if merchant.test_webhook_url and not merchant.test_webhook_secret:
+            issued = _new_webhook_secret()
+            merchant.test_webhook_secret = encrypt_identifier(issued)
+
+        db.session.add(merchant)
+        return issued
+
+    merchant.webhook_url = clean_webhook_url(webhook_url)
 
     if merchant.webhook_url and not merchant.webhook_secret:
         issued = _new_webhook_secret()
@@ -247,7 +325,7 @@ def update_webhook_url(merchant, user, transaction_pin, webhook_url):
 
 
 def stage_charge(merchant, reference, amount, callback_url=None,
-                 currency_ticker='ngn'):
+                 currency_ticker='ngn', livemode=True):
     """Create, or return, the charge for `reference`. Does not commit.
 
     Creating a charge is idempotent on the merchant's own reference: a shop
@@ -273,7 +351,8 @@ def stage_charge(merchant, reference, amount, callback_url=None,
     callback_url = clean_callback_url(callback_url)
 
     existing = ChargeModel.query.filter_by(
-        merchant_id=merchant.id, reference=reference).first()
+        merchant_id=merchant.id, livemode=bool(livemode),
+        reference=reference).first()
 
     if existing:
         return existing
@@ -285,6 +364,7 @@ def stage_charge(merchant, reference, amount, callback_url=None,
         amount=value.quantize(Decimal('0.01')),
         currency_ticker=(currency_ticker or 'ngn').lower(),
         status=PENDING,
+        livemode=bool(livemode),
         callback_url=callback_url,
         expires_at=datetime.now() + timedelta(seconds=CHARGE_TTL_SECONDS),
         merchant_id=merchant.id,
@@ -356,6 +436,12 @@ def pay_charge_from_wallet(charge, buyer, transaction_pin):
     whole settlement in one transaction so a failure cannot leave the buyer
     debited and the charge unpaid.
     """
+    if not charge.livemode:
+        # Real money must never settle a test charge.
+        raise RegistrationError(400, 'bad request',
+                                'this is a test payment and cannot be paid '
+                                'with real money')
+
     if charge.status == PAID:
         # Paying twice is a double charge, and the second attempt is usually a
         # retry of a request whose response was lost.
@@ -544,6 +630,9 @@ def match_inbound_payment(wallet, amount_received, session_id):
     now = datetime.now()
     candidates = ChargeModel.query.filter(
         ChargeModel.merchant_id == merchant.id,
+        # A real transfer never settles a test charge, even one for the
+        # same amount: that would make a test indistinguishable from a sale.
+        ChargeModel.livemode.is_(True),
         ChargeModel.status == PENDING,
         ChargeModel.amount == sent,
         ChargeModel.expires_at > now,
@@ -575,3 +664,48 @@ def match_inbound_payment(wallet, amount_received, session_id):
           f'{merchant.business_name} settled by transfer, session '
           f'{session_id}')
     return charge
+
+
+SIMULATED_SUCCESS = 'success'
+SIMULATED_FAILURE = 'failure'
+PAID_BY_SIMULATION = 'simulated'
+
+
+def simulate_payment(charge, outcome):
+    """Settle a TEST charge as if the buyer had paid, or had walked away.
+
+    'success' marks it paid and queues charge.paid to the test webhook;
+    'failure' closes it unpaid (expired), as an abandoned checkout would.
+    Refuses any live charge. Does not commit. Returns (charge, delivery).
+    """
+    from ..models.charge import EXPIRED
+    from .merchant_webhook import enqueue_charge_paid
+
+    if charge.livemode:
+        raise RegistrationError(400, 'bad request',
+                                'only test charges can be simulated')
+
+    if outcome not in (SIMULATED_SUCCESS, SIMULATED_FAILURE):
+        raise RegistrationError(400, 'bad request',
+                                "outcome must be 'success' or 'failure'")
+
+    expire_if_due(charge)
+
+    if charge.status != PENDING:
+        raise RegistrationError(409, 'conflict',
+                                f'this charge is already {charge.status}')
+
+    delivery = None
+
+    if outcome == SIMULATED_SUCCESS:
+        charge.status = PAID
+        charge.method = PAID_BY_SIMULATION
+        charge.paid_at = datetime.now()
+        charge.settlement_reference = f'SIM-{secrets.token_hex(8).upper()}'
+        merchant = MerchantModel.query.filter_by(id=charge.merchant_id).first()
+        delivery = enqueue_charge_paid(charge, merchant)
+    else:
+        charge.status = EXPIRED
+
+    db.session.add(charge)
+    return charge, delivery

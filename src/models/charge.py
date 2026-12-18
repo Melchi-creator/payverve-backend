@@ -40,8 +40,9 @@ class ChargeModel(db.Model, BaseModel, metaclass=MetaBaseModel):
     __table_args__ = (
         # A shop retrying "create charge for order 1234" must get the same
         # charge back, not a second one the buyer could also pay.
-        UniqueConstraint('merchant_id', 'reference',
-                         name='uq_charges_merchant_reference'),
+        # Per mode: a shop's test order 1234 must not block its live one.
+        UniqueConstraint('merchant_id', 'livemode', 'reference',
+                         name='uq_charges_merchant_mode_reference'),
     )
 
     id = db.Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
@@ -57,6 +58,12 @@ class ChargeModel(db.Model, BaseModel, metaclass=MetaBaseModel):
     currency_ticker = db.Column(db.String(), nullable=False, default='ngn')
 
     status = db.Column(db.String(), nullable=False, default=PENDING)
+
+    # False for a charge made with a test key. A test charge is never matched
+    # to a real transfer, cannot be paid from a wallet, and is settled only by
+    # simulation.
+    livemode = db.Column(db.Boolean(), nullable=False, default=True,
+                         server_default='true')
 
     # 'wallet' or 'transfer'; null until the buyer picks one and pays.
     method = db.Column(db.String(), nullable=True)

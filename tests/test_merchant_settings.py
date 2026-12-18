@@ -96,7 +96,8 @@ def key_works(secret):
     """Whether the shop's server is let in with this secret key."""
     with app.test_request_context(
             headers={'Authorization': f'Bearer {secret}'}):
-        result = merchant_required(lambda merchant=None: ('ok', 200))()
+        result = merchant_required(
+            lambda merchant=None, livemode=True: ('ok', 200))()
         return result[1] == 200
 
 

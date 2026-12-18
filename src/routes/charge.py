@@ -24,6 +24,12 @@ ChargeBlueprint.route("/charges", methods=['POST'])(
 ChargeBlueprint.route("/charges/<string:reference>", methods=['GET'])(
     merchant_required(ChargeResource.verify))
 
+# Test mode: the shop's server settles one of its own TEST charges. A live key
+# is refused inside the handler.
+ChargeBlueprint.route("/charges/<string:reference>/simulate-payment",
+                      methods=['POST'])(
+    merchant_required(ChargeResource.simulate))
+
 # Buyer's browser, arriving from the shop with no Payverve session. The
 # charge_code is the credential: unguessable, and it reveals only this one
 # charge.
@@ -34,6 +40,11 @@ ChargeBlueprint.route("/checkout/<string:charge_code>", methods=['GET'])(
 # buyer's browser. It polls the JSON route above until the charge is paid.
 ChargeBlueprint.route("/pay/<string:charge_code>", methods=['GET'])(
     CheckoutResource.page)
+
+# The test checkout's simulate buttons. Test charges only.
+ChargeBlueprint.route("/checkout/<string:charge_code>/simulate",
+                      methods=['POST'], endpoint='simulate_checkout')(
+    CheckoutResource.simulate)
 
 # Buyer paying from their Payverve balance, signed in.
 ChargeBlueprint.route("/checkout/<string:charge_code>/pay-with-wallet",

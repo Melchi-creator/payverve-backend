@@ -61,13 +61,29 @@ def _charge_view(charge, merchant, include_payment_details):
         'currency': charge.currency_ticker.upper(),
         'status': charge.status,
         'method': charge.method,
+        # False for a test charge: no real money moves.
+        'livemode': bool(charge.livemode),
         'business_name': merchant.business_name,
         'expires_at': charge.expires_at.isoformat(),
         # Drives the countdown on the checkout screen.
         'seconds_remaining': charge.seconds_remaining(),
     }
 
-    if include_payment_details:
+    if include_payment_details and not charge.livemode:
+        # A test checkout shows no real account number and offers no real
+        # wallet: it is paid by simulation only.
+        view['bank_transfer'] = {
+            'available': False, 'account_number': None, 'bank_name': None,
+            'account_name': merchant.business_name,
+            'unavailable_reason': 'test payment: no real account is used',
+        }
+        view['return_url'] = checkout.return_url(charge)
+        view['wallet'] = {'available': False,
+                          'description': 'test payments are simulated'}
+        view['simulate'] = {'available': True,
+                            'outcomes': ['success', 'failure']}
+
+    elif include_payment_details:
         bank_account = checkout.merchant_bank_account(merchant)
         view['bank_transfer'] = {
             'available': bank_account is not None,
@@ -95,8 +111,11 @@ class ChargeResource(Resource):
     """ One intended payment to a merchant """
 
     @staticmethod
-    def create(merchant=None):
-        """Shop server creates a charge. Idempotent on its own reference."""
+    def create(merchant=None, livemode=True):
+        """Shop server creates a charge. Idempotent on its own reference.
+
+        A test secret key creates a test charge (livemode false).
+        """
         try:
             payload = request.get_json(silent=True) or {}
             charge = checkout.stage_charge(
@@ -105,6 +124,7 @@ class ChargeResource(Resource):
                 amount=payload.get('amount'),
                 callback_url=payload.get('callback_url'),
                 currency_ticker=payload.get('currency', 'ngn'),
+                livemode=livemode,
             )
             db.session.commit()
 
@@ -140,15 +160,18 @@ class ChargeResource(Resource):
             }), 500
 
     @staticmethod
-    def verify(reference=None, merchant=None):
+    def verify(reference=None, merchant=None, livemode=True):
         """Shop server asks whether its own reference is paid.
 
         This is the only answer a shop should act on. The buyer being
         redirected back proves nothing: that redirect is under their control.
         """
         try:
+            # Only the key's own mode: a test key never sees a live charge,
+            # and a live key never mistakes a test charge for a sale.
             charge = ChargeModel.query.filter_by(
-                merchant_id=merchant.id, reference=reference).first()
+                merchant_id=merchant.id, livemode=bool(livemode),
+                reference=reference).first()
 
             if not charge:
                 return jsonify({
@@ -179,6 +202,72 @@ class ChargeResource(Resource):
                 'status_message': 'database error',
                 'message': 'could not fetch the charge'
             }), 500
+
+
+    @staticmethod
+    def simulate(reference=None, merchant=None, livemode=True):
+        """Settle a TEST charge from the shop's server, for automated tests.
+
+        Body: {"outcome": "success" | "failure"}. Test secret key only.
+        """
+        if livemode:
+            return jsonify({
+                'code': 403,
+                'status_message': 'forbidden',
+                'message': 'payments can only be simulated with a test '
+                           'secret key'
+            }), 403
+
+        charge = ChargeModel.query.filter_by(
+            merchant_id=merchant.id, livemode=False,
+            reference=reference).first()
+
+        if not charge:
+            return jsonify({
+                'code': 404,
+                'status_message': 'not found',
+                'message': 'no test charge with that reference'
+            }), 404
+
+        return _simulate(charge, merchant)
+
+
+def _simulate(charge, merchant):
+    """Shared by the API call and the checkout page's test buttons."""
+    try:
+        payload = request.get_json(silent=True) or {}
+        charge, delivery = checkout.simulate_payment(
+            charge, (payload.get('outcome') or 'success').strip().lower())
+        db.session.commit()
+
+        if delivery:
+            run_detached('charge-paid-webhook', _deliver_in_app_context,
+                         current_app._get_current_object(), delivery.id)
+
+        return jsonify({
+            'code': 200,
+            'status_message': 'success',
+            'message': 'test payment simulated',
+            'data': {
+                **_charge_view(charge, merchant, False),
+                'paid': charge.status == 'paid',
+                'paid_at': charge.paid_at.isoformat()
+                if charge.paid_at else None,
+                'settlement_reference': charge.settlement_reference,
+            }
+        }), 200
+
+    except RegistrationError as e:
+        db.session.rollback()
+        return jsonify(e.as_payload()), e.code
+
+    except DATABASE_ERRORS:
+        db.session.rollback()
+        return jsonify({
+            'code': 500,
+            'status_message': 'database error',
+            'message': 'could not simulate the payment'
+        }), 500
 
 
 class CheckoutResource(Resource):
@@ -240,7 +329,10 @@ class CheckoutResource(Resource):
             html = render_template(
                 'checkout/pay.html', charge=view, failed=False,
                 status_url=url_for('charge.read', charge_code=charge_code)
-                if charge else None)
+                if charge else None,
+                simulate_url=url_for('charge.simulate_checkout',
+                                     charge_code=charge_code)
+                if charge and not charge.livemode else None)
             response = make_response(html, 200 if charge else 404)
 
         except DATABASE_ERRORS:
@@ -254,6 +346,22 @@ class CheckoutResource(Resource):
         response.headers['Cache-Control'] = 'no-store'
         response.headers['Referrer-Policy'] = 'no-referrer'
         return response
+
+    @staticmethod
+    def simulate(charge_code=None):
+        """The test checkout's buttons. The charge_code is the credential,
+        as for reading the checkout, and only a test charge can be settled."""
+        charge = ChargeModel.query.filter_by(charge_code=charge_code).first()
+
+        if not charge or charge.livemode:
+            return jsonify({
+                'code': 404,
+                'status_message': 'not found',
+                'message': 'this test checkout link is not valid'
+            }), 404
+
+        merchant = MerchantModel.query.filter_by(id=charge.merchant_id).first()
+        return _simulate(charge, merchant)
 
     @staticmethod
     def pay_with_wallet(charge_code=None):

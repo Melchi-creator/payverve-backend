@@ -39,6 +39,10 @@ class MerchantResource(Resource):
             merchant, secret_key, webhook_secret = checkout.stage_merchant(
                 user, payload.get('business_name'),
                 webhook_url=payload.get('webhook_url'))
+            # Test keys from the start, so a new shop can build its
+            # integration before taking a real payment.
+            test_public, test_secret, test_webhook_secret = \
+                checkout.stage_test_keys(merchant)
             db.session.commit()
 
             return jsonify({
@@ -57,8 +61,14 @@ class MerchantResource(Resource):
                     # Used to verify the signature on webhooks we send. Like
                     # the secret key, shown once.
                     'webhook_secret': webhook_secret,
-                    'notice': 'store the secret key and webhook secret now; '
-                              'neither can be shown again'
+                    # Test mode: charges made with these never move money.
+                    'test': {
+                        'public_key': test_public,
+                        'secret_key': test_secret,
+                        'webhook_secret': test_webhook_secret,
+                    },
+                    'notice': 'store the secret keys and webhook secrets '
+                              'now; none of them can be shown again'
                 }
             }), 201
 
@@ -119,6 +129,7 @@ class MerchantResource(Resource):
                     'webhook_url': merchant.webhook_url,
                     'webhook_configured': bool(merchant.webhook_url
                                                and merchant.webhook_secret),
+                    'test': _test_profile(merchant),
                     'is_active': merchant.is_active,
                     # Null until the owner's KYC produces a BellBank account.
                     # Without it the shop cannot be paid by bank transfer, and
@@ -141,6 +152,30 @@ class MerchantResource(Resource):
 
 _DB_ERRORS = (InternalError, OperationalError, DisconnectionError,
               ProgrammingError, SQLAlchemyError)
+
+
+def _test_profile(merchant):
+    """The shop's test-mode credentials as the owner may see them."""
+    ready = bool(merchant.test_secret_key_hash)
+    return {
+        'keys_issued': ready,
+        'public_key': merchant.test_public_key,
+        'secret_key_preview': f'...{merchant.test_secret_key_preview}'
+        if ready else None,
+        'webhook_url': merchant.test_webhook_url,
+        'webhook_configured': bool(merchant.test_webhook_url
+                                   and merchant.test_webhook_secret),
+    }
+
+
+def _live_from(source):
+    """'live' (the default) or 'test', from a body or the query string."""
+    mode = str((source or {}).get('mode') or 'live').strip().lower()
+
+    if mode not in ('live', 'test'):
+        raise RegistrationError(400, 'bad request',
+                                "mode must be 'live' or 'test'")
+    return mode == 'live'
 
 
 def _owner_and_merchant():
@@ -202,10 +237,13 @@ class MerchantSettingsResource(Resource):
     def rotate_secret_key():
         """Issue a new secret key; the old one stops working at once."""
         def action(merchant, user, payload):
+            live = _live_from(payload)
             secret_key = checkout.rotate_secret_key(
-                merchant, user, payload.get('transaction_pin'))
+                merchant, user, payload.get('transaction_pin'), live=live)
             return {
-                'public_key': merchant.public_key,
+                'mode': 'live' if live else 'test',
+                'public_key': merchant.public_key if live
+                else merchant.test_public_key,
                 'secret_key': secret_key,
                 'notice': 'the previous secret key no longer works; update '
                           'your server now and store this key, it cannot '
@@ -219,9 +257,11 @@ class MerchantSettingsResource(Resource):
     def rotate_webhook_secret():
         """Issue a new webhook signing secret."""
         def action(merchant, user, payload):
+            live = _live_from(payload)
             webhook_secret = checkout.rotate_webhook_secret(
-                merchant, user, payload.get('transaction_pin'))
+                merchant, user, payload.get('transaction_pin'), live=live)
             return {
+                'mode': 'live' if live else 'test',
                 'webhook_secret': webhook_secret,
                 'notice': 'webhooks are now signed with this secret, '
                           'including retries already queued; store it, it '
@@ -240,13 +280,17 @@ class MerchantSettingsResource(Resource):
                     400, 'bad request',
                     'webhook_url is required (null turns webhooks off)')
 
+            live = _live_from(payload)
             issued = checkout.update_webhook_url(
                 merchant, user, payload.get('transaction_pin'),
-                payload.get('webhook_url'))
+                payload.get('webhook_url'), live=live)
+            url = merchant.webhook_url if live else merchant.test_webhook_url
+            secret = merchant.webhook_secret if live \
+                else merchant.test_webhook_secret
             data = {
-                'webhook_url': merchant.webhook_url,
-                'webhook_configured': bool(merchant.webhook_url
-                                           and merchant.webhook_secret),
+                'mode': 'live' if live else 'test',
+                'webhook_url': url,
+                'webhook_configured': bool(url and secret),
             }
 
             if issued:
@@ -256,6 +300,30 @@ class MerchantSettingsResource(Resource):
 
         return _owner_change(action, 'webhook url updated',
                              'could not update the webhook url')
+
+
+    @staticmethod
+    def generate_test_keys():
+        """Issue test keys and a test webhook secret, replacing any old ones.
+
+        For shops created before test mode, and to start test mode afresh.
+        """
+        def action(merchant, user, payload):
+            public_key, secret_key, webhook_secret = \
+                checkout.generate_test_keys(
+                    merchant, user, payload.get('transaction_pin'))
+            return {
+                'mode': 'test',
+                'public_key': public_key,
+                'secret_key': secret_key,
+                'webhook_secret': webhook_secret,
+                'notice': 'store the test secret key and test webhook secret '
+                          'now; neither can be shown again. Any previous '
+                          'test secret key no longer works',
+            }
+
+        return _owner_change(action, 'test keys issued',
+                             'could not issue test keys')
 
 
 _CHARGE_STATUSES = ('pending', 'paid', 'expired')
@@ -404,6 +472,11 @@ class MerchantDashboardResource(Resource):
             if refused:
                 return refused
 
+            try:
+                livemode = _live_from(request.args)
+            except RegistrationError as e:
+                return jsonify(e.as_payload()), e.code
+
             status = (request.args.get('status') or '').strip().lower()
             if status and status not in _CHARGE_STATUSES:
                 return jsonify({
@@ -424,7 +497,9 @@ class MerchantDashboardResource(Resource):
                 }), 400
 
             now = datetime.now()
-            query = ChargeModel.query.filter_by(merchant_id=merchant.id)
+            # One mode at a time: test orders never mix with real revenue.
+            query = ChargeModel.query.filter_by(merchant_id=merchant.id,
+                                                livemode=livemode)
 
             # Expiry is decided by the clock, not only by the stored status,
             # so the filter has to ask the same question _charge_status does.
@@ -444,7 +519,7 @@ class MerchantDashboardResource(Resource):
                     .offset((page - 1) * per_page).limit(per_page).all())
 
             paid = ChargeModel.query.filter_by(
-                merchant_id=merchant.id, status='paid')
+                merchant_id=merchant.id, livemode=livemode, status='paid')
             paid_total = paid.with_entities(
                 func.coalesce(func.sum(ChargeModel.amount), 0)).scalar()
 
@@ -461,7 +536,9 @@ class MerchantDashboardResource(Resource):
                         'created_at': _iso(c.created_at),
                         'paid_at': _iso(c.paid_at),
                         'expires_at': _iso(c.expires_at),
+                        'livemode': bool(c.livemode),
                     } for c in rows],
+                    'mode': 'live' if livemode else 'test',
                     'page': page,
                     'per_page': per_page,
                     'total': total,
