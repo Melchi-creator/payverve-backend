@@ -26,11 +26,83 @@ from ..dto import UserDTOCreate
 from ..auth import (caller_id, caller_is_admin, forbidden, not_found,
                     owns)
 from ..middlewares import MailtrapHelper
-from ..models import CurrencyModel, UserModel, WalletModel, db
+from ..models import CurrencyModel, KYCModel, UserModel, WalletModel, db
 from ..services import registration, virtual_account
 from ..models.token_verification import TokenVerificationModel
 from ..utilities import Cryptographer, parse_params, pin_digits, run_detached
 from ..value_object import EmailCheck, MinimumBalance, MobileNumberCheck, PasswordValidation, UsernameCheck
+
+
+def _bad_request(message):
+    return jsonify({
+        'code': 400,
+        'status_message': 'bad request',
+        'message': message
+    }), 400
+
+
+def _bvn_verified(user):
+    kyc = KYCModel.query.filter_by(user_id=user.id).first()
+    return bool(kyc and kyc.bvn_present)
+
+
+def _identity_changes(user, fields):
+    """The identity fields this request would actually change, validated.
+
+    Returns {attribute: new value} -- only values that differ from what is
+    stored, so a form that re-sends unchanged details is not refused by the
+    lock after BVN verification -- or a 400 response tuple.
+    """
+    changes = {}
+
+    for name in ('first_name', 'last_name', 'middle_name'):
+        value = fields.get(name)
+
+        if value is None:
+            continue
+
+        value = str(value).strip()
+
+        # Middle name is optional and may be cleared; the others may not.
+        if not value and name != 'middle_name':
+            return _bad_request(f"{name.replace('_', ' ')} cannot be empty")
+
+        value = value or None
+
+        if value != (getattr(user, name) or None):
+            changes[name] = value
+
+    gender = fields.get('gender')
+
+    if gender is not None:
+        gender = str(gender).strip().lower()
+
+        if gender not in ('male', 'female'):
+            return _bad_request("gender must be either 'male' or 'female'")
+
+        if gender != str(user.gender or '').strip().lower():
+            changes['gender'] = gender
+
+    dob = fields.get('date_of_birth')
+
+    if dob is not None:
+        try:
+            dob = datetime.strptime(str(dob).strip(), '%Y-%m-%d').date()
+        except ValueError:
+            return _bad_request('date of birth must be in the format '
+                                'YYYY-MM-DD')
+
+        # The same rule registration applies.
+        if datetime.now().year - dob.year < 18:
+            return _bad_request('you must be 18 years and above')
+
+        held = user.date_of_birth
+        held = held.date() if isinstance(held, datetime) else held
+
+        if dob != held:
+            changes['date_of_birth'] = dob
+
+    return changes
 
 
 class UserResource(Resource):
@@ -520,14 +592,29 @@ class UserResource(Resource):
                     'message': 'no user account was found'
                 }), 404
 
-            if 'first_name' in fields and fields['first_name'] is not None:
-                user.first_name = fields['first_name']
+            # Name, date of birth and gender are what the BVN check compared.
+            # Until the BVN is verified the customer may correct them -- that
+            # is how a mismatch at the KYC step gets fixed. After it, they are
+            # locked: changing them would leave the account disagreeing with
+            # the BVN record and with the client already created at the bank.
+            # Staff can still change them through the audited repair tool.
+            identity = _identity_changes(user, fields)
 
-            if 'last_name' in fields and fields['last_name'] is not None:
-                user.last_name = fields['last_name']
+            if isinstance(identity, tuple):
+                return identity  # a validation error response
 
-            if 'middle_name' in fields and fields['middle_name'] is not None:
-                user.middle_name = fields['middle_name']
+            if identity and _bvn_verified(user):
+                return jsonify({
+                    'code': 403,
+                    'status_message': 'forbidden',
+                    'message': 'your name, date of birth and gender are '
+                               'locked once your bvn is verified, contact '
+                               'support to change them',
+                    'data': {'locked_fields': sorted(identity)}
+                }), 403
+
+            for name, value in identity.items():
+                setattr(user, name, value)
 
             if 'email_address' in fields and fields['email_address'] is not None:
                 user.email_address = fields['email_address']
@@ -535,33 +622,6 @@ class UserResource(Resource):
             if 'mobile_number' in fields and fields['mobile_number'] is not None:
                 user.mobile_number = fields['mobile_number']
 
-            if 'gender' in fields and fields['gender'] is not None:
-
-                gender_check = ["male", "female"]
-
-                if fields['gender'].lower() not in gender_check:
-                    return jsonify({
-                        'code': 400,
-                        'status_message': 'bad request',
-                        'message': "gender must be either 'male' or 'female'"
-                    }), 400
-
-                user.gender = fields['gender']
-
-            if 'date_of_birth' in fields and fields['date_of_birth'] is not None:
-
-                parsed_date_of_birth = datetime.strptime(
-                    fields['date_of_birth'], '%Y-%m-%d').year
-                age = int(datetime.now().year) - int(parsed_date_of_birth)
-
-                if age < 17:
-                    return jsonify({
-                        'code': 400,
-                        'status_message': 'bad request',
-                        'message': 'you must be 17 years and above'
-                    }), 400
-
-                user.date_of_birth = fields['date_of_birth']
 
             # if 'house_number' in fields and fields['house_number'] is not None:
             #     user.house_number = fields['house_number']

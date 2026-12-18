@@ -272,6 +272,16 @@ def _iso(value):
     return value.isoformat() if value else None
 
 
+def _bvn_attempts_left(kyc):
+    """Failed BVN checks the customer may still make before waiting."""
+    from .kyc import BVN_MAX_FAILURES, _bvn_failures_in_window
+
+    if not kyc:
+        return BVN_MAX_FAILURES
+    return max(BVN_MAX_FAILURES
+               - _bvn_failures_in_window(kyc, datetime.now()), 0)
+
+
 class MerchantDashboardResource(Resource):
     """ What the signed-in owner sees in the business dashboard """
 
@@ -304,6 +314,7 @@ class MerchantDashboardResource(Resource):
                 'bvn_present': bool(kyc and kyc.bvn_present),
                 'nin_present': bool(kyc and kyc.nin_present),
                 'address_present': bool(kyc and kyc.address_present),
+                'bvn_attempts_left': _bvn_attempts_left(kyc),
             }
             kyc_complete = (kyc_data['bvn_present'] and kyc_data['nin_present']
                             and kyc_data['address_present'])
@@ -315,6 +326,14 @@ class MerchantDashboardResource(Resource):
                     'user_id': str(user.id),
                     'first_name': user.first_name,
                     'last_name': user.last_name,
+                    # The rest of the identity the BVN check compares, so
+                    # the KYC step can show it and let it be corrected.
+                    'middle_name': user.middle_name,
+                    'date_of_birth': _iso(user.date_of_birth),
+                    'gender': user.gender,
+                    # Once the BVN is verified these can only be changed by
+                    # staff; PUT /users/<id> refuses them.
+                    'identity_locked': kyc_data['bvn_present'],
                     'email_address': user.email_address,
                     'email_verified': bool(user.email_verified),
                     # Whether one is set, never anything about the pin itself.
