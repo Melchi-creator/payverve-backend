@@ -35,6 +35,15 @@ class KYCModel(db.Model, BaseModel, metaclass=MetaBaseModel):
     phone_number_present = db.Column(db.Boolean(), nullable=False, default=False)
     address_present = db.Column(db.Boolean(), nullable=False, default=False)
 
+    # Failed BVN identity checks in the current window. A customer can now
+    # correct their name and date of birth and try again, and the error says
+    # which fields disagree: unlimited tries would let anyone walk a stranger's
+    # date of birth out of a BVN, each try a paid lookup. See
+    # resources/kyc.py for the limit.
+    bvn_check_failures = db.Column(db.Integer, nullable=False, default=0,
+                                   server_default='0')
+    bvn_check_failed_at = db.Column(db.DateTime(), nullable=True)
+
     created_at = db.Column(db.DateTime(), default=datetime.now, nullable=False)
     updated_at = db.Column(db.DateTime(), onupdate=datetime.now, nullable=True)
 

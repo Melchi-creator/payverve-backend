@@ -1,6 +1,8 @@
 """
 
 """
+from datetime import datetime, timedelta
+
 from flask import jsonify, request
 from flask_restful import Resource
 from flask_restful.reqparse import Argument
@@ -19,6 +21,42 @@ from ..services import registration, virtual_account
 from ..utilities import (encrypt_identifier, hash_identifier,
                          parse_params)
 from ..value_object import BVNCheck, NINCheck
+
+
+# Failed BVN identity checks allowed per customer before they must wait.
+# A customer may correct their name, date of birth and gender and try again,
+# and a mismatch names the fields that disagree; without a limit that is a way
+# to read a stranger's date of birth out of their BVN one guess at a time, and
+# in production every guess is a paid lookup. Five covers a few honest typos.
+BVN_MAX_FAILURES = 5
+BVN_FAILURE_WINDOW = timedelta(hours=24)
+
+
+def _bvn_failures_in_window(kyc, now):
+    """Failed checks still counting against the customer."""
+    if not kyc.bvn_check_failed_at or (
+            now - kyc.bvn_check_failed_at >= BVN_FAILURE_WINDOW):
+        return 0
+    return kyc.bvn_check_failures or 0
+
+
+def _record_bvn_failure(kyc, now):
+    """Count a failed check, commit it, and return the attempts left.
+
+    Committed here because the caller answers 400 straight after, without
+    reaching the save at the end of update().
+    """
+    kyc.bvn_check_failures = _bvn_failures_in_window(kyc, now) + 1
+    kyc.bvn_check_failed_at = now
+    kyc.save()
+    return max(BVN_MAX_FAILURES - kyc.bvn_check_failures, 0)
+
+
+def _attempts_note(left):
+    if left == 0:
+        return (' you have no attempts left today, try again in 24 hours '
+                'or contact support')
+    return f' ({left} attempt{"s" if left != 1 else ""} left)'
 
 
 def _caller_id():
@@ -363,6 +401,19 @@ class KYCResource(Resource):
                 # deleting it -- the customer just sees inbound transfers
                 # refused with 'KYC verification incomplete'. Catching it
                 # here turns that into a form error they can correct.
+                now = datetime.now()
+
+                if _bvn_failures_in_window(kyc, now) >= BVN_MAX_FAILURES:
+                    retry_at = kyc.bvn_check_failed_at + BVN_FAILURE_WINDOW
+                    return jsonify({
+                        'code': 429,
+                        'status_message': 'too many requests',
+                        'message': 'too many failed bvn checks, try again '
+                                   'in 24 hours or contact support',
+                        'data': {'attempts_left': 0,
+                                 'retry_after': retry_at.isoformat()}
+                    }), 429
+
                 owner = UserModel.query.filter_by(id=kyc.user_id).first()
                 identity = verify_bvn_identity(
                     fields['bvn'],
@@ -374,27 +425,39 @@ class KYCResource(Resource):
                 if identity.not_found:
                     # A mistyped or invented BVN. Sending it on would have
                     # BellBank create a client that can never be paid.
+                    # Counted too: probing numbers is the same guessing.
+                    left = _record_bvn_failure(kyc, now)
                     return jsonify({
                         'code': 400,
                         'status_message': 'bad request',
                         'message': "we couldn't find that bvn, check the "
-                                   'number and try again',
-                        'data': {'mismatched_fields': ['bvn']}
+                                   'number and try again' + _attempts_note(left),
+                        'data': {'mismatched_fields': ['bvn'],
+                                 'attempts_left': left}
                     }), 400
 
                 if identity.checked and not identity.ok:
                     # Names the fields that disagree and never the values
                     # held against the bvn: returning those would make
                     # this endpoint a lookup service for any bvn.
+                    left = _record_bvn_failure(kyc, now)
                     wrong = ', '.join(
                         f.replace('_', ' ') for f in identity.mismatches)
                     return jsonify({
                         'code': 400,
                         'status_message': 'bad request',
                         'message': f'your {wrong} does not match your bvn '
-                                   f'record, please correct it and try again',
-                        'data': {'mismatched_fields': identity.mismatches}
+                                   f'record, please correct it and try again'
+                                   + _attempts_note(left),
+                        'data': {'mismatched_fields': identity.mismatches,
+                                 'attempts_left': left}
                     }), 400
+
+                # A pass clears the count. An unanswered check (provider
+                # not configured or down) neither counts nor clears.
+                if identity.checked:
+                    kyc.bvn_check_failures = 0
+                    kyc.bvn_check_failed_at = None
 
                 # Uniqueness moved off the value column, which is now
                 # ciphertext and cannot be constrained: Fernet is
