@@ -45,12 +45,15 @@ def sign(secret, raw_payload):
     return hmac.new(secret.encode(), raw_payload, hashlib.sha256).hexdigest()
 
 
-def _merchant_secret(merchant):
-    """The merchant's webhook signing secret, or None if never issued."""
-    if not merchant.webhook_secret:
+def _merchant_secret(merchant, livemode=True):
+    """The merchant's signing secret for that mode, or None if never issued."""
+    stored = merchant.webhook_secret if livemode else \
+        merchant.test_webhook_secret
+
+    if not stored:
         return None
 
-    return decrypt_identifier(merchant.webhook_secret)
+    return decrypt_identifier(stored)
 
 
 def enqueue_charge_paid(charge, merchant):
@@ -59,11 +62,20 @@ def enqueue_charge_paid(charge, merchant):
     Returns the delivery row, or None when the shop has no webhook configured
     -- which is normal: a shop may choose to poll instead.
     """
-    if not merchant or not merchant.webhook_url:
+    if not merchant:
+        return None
+
+    # Test events go to the test address, so a shop's live endpoint never
+    # receives a test payment it might ship an order for.
+    target_url = merchant.webhook_url if charge.livemode else \
+        merchant.test_webhook_url
+
+    if not target_url:
         return None
 
     payload = json.dumps({
         'event': CHARGE_PAID,
+        'livemode': bool(charge.livemode),
         'data': {
             'reference': charge.reference,
             'charge_code': charge.charge_code,
@@ -79,8 +91,9 @@ def enqueue_charge_paid(charge, merchant):
     # noinspection PyArgumentList
     delivery = WebhookDeliveryModel(
         event=CHARGE_PAID,
-        target_url=merchant.webhook_url,
+        target_url=target_url,
         payload=payload,
+        livemode=bool(charge.livemode),
         status=PENDING,
         attempts=0,
         next_attempt_at=datetime.now(),
@@ -104,7 +117,8 @@ def attempt(delivery_id):
         return None
 
     merchant = MerchantModel.query.filter_by(id=delivery.merchant_id).first()
-    secret = _merchant_secret(merchant) if merchant else None
+    secret = _merchant_secret(merchant, delivery.livemode is not False) \
+        if merchant else None
 
     if not secret:
         delivery.status = FAILED

@@ -32,7 +32,9 @@ def merchant_required(f):
 
     The merchant is passed to the handler as `merchant`, so a handler can
     never act on a merchant id taken from the URL or body -- the caller only
-    ever reaches the merchant their own key belongs to.
+    ever reaches the merchant their own key belongs to. `livemode` says
+    whether that was the live or the test key: it decides which charges the
+    caller can see and create.
     """
     @wraps(f)
     def decorated(*args, **kwargs):
@@ -41,12 +43,13 @@ def merchant_required(f):
         if not header.startswith(SCHEME):
             return _refused()
 
-        merchant = merchant_for_secret(header[len(SCHEME):])
+        merchant, livemode = merchant_for_secret(header[len(SCHEME):])
 
         if not merchant:
             return _refused()
 
         kwargs['merchant'] = merchant
+        kwargs['livemode'] = livemode
         return f(*args, **kwargs)
 
     return decorated

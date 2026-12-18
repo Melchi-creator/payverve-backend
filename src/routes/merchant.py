@@ -24,6 +24,9 @@ MerchantBlueprint.route("/merchants/me/webhook-secret", methods=['POST'])(
     jwt_required(MerchantSettingsResource.rotate_webhook_secret))
 MerchantBlueprint.route("/merchants/me/webhook", methods=['PUT'])(
     jwt_required(MerchantSettingsResource.update_webhook_url))
+# Each of the three above takes "mode": "live" (default) or "test" in the body.
+MerchantBlueprint.route("/merchants/me/test-keys", methods=['POST'])(
+    jwt_required(MerchantSettingsResource.generate_test_keys))
 
 # The business dashboard. Signed-in owner only; no merchant id is ever taken
 # from the request, so an owner can only ever see their own shop.

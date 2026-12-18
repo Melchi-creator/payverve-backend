@@ -20,8 +20,9 @@ wallet. Payverve tells your server when an order is paid.
 6. [Webhooks](#6-webhooks)
 7. [Managing your keys and webhook](#7-managing-your-keys-and-webhook)
 8. [Errors](#8-errors)
-9. [Things to know before going live](#9-things-to-know-before-going-live)
-10. [Integration checklist](#10-integration-checklist)
+9. [Test mode](#9-test-mode)
+10. [Things to know before going live](#10-things-to-know-before-going-live)
+11. [Integration checklist](#11-integration-checklist)
 
 ---
 
@@ -104,16 +105,25 @@ calling `GET /charges/{reference}`.
     "secret_key": "sk_live_…",
     "webhook_url": "https://kebistores.com/payverve/webhook",
     "webhook_secret": "whsec_…",
-    "notice": "store the secret key and webhook secret now; neither can be shown again"
+    "test": {
+      "public_key": "pk_test_…",
+      "secret_key": "sk_test_…",
+      "webhook_secret": "whsec_…"
+    },
+    "notice": "store the secret keys and webhook secrets now; none of them can be shown again"
   }
 }
 ```
 
+You get two sets of keys. The `sk_live_…` key takes real payments. The
+`sk_test_…` key, under `test`, makes test charges that never move money:
+build and test with it first (see [section 9](#9-test-mode)).
+
 | Key | What it is for | Where it may live |
 |---|---|---|
-| `public_key` (`pk_…`) | Identifies your shop. Not needed for any call today. | Anywhere |
-| `secret_key` (`sk_…`) | Authenticates your server when it creates and checks charges. | **Your server only**, in an environment variable |
-| `webhook_secret` (`whsec_…`) | Lets you check that a webhook really came from Payverve. | **Your server only** |
+| `public_key` (`pk_live_…` / `pk_test_…`) | Identifies your shop. Not needed for any call today. | Anywhere |
+| `secret_key` (`sk_live_…` / `sk_test_…`) | Authenticates your server when it creates and checks charges. The live key takes real payments; the test key only test ones. | **Your server only**, in an environment variable |
+| `webhook_secret` (`whsec_…`) | Lets you check that a webhook really came from Payverve. Live and test webhooks each have their own. | **Your server only** |
 
 > **Store `secret_key` and `webhook_secret` now.** Payverve keeps only a hash
 > of the secret key and cannot show either again. If you lose one, replace it
@@ -370,8 +380,12 @@ X-Payverve-Signature: 5d41402abc4b2a76b9719d911017c592…
 
 **Body:**
 ```json
-{"data":{"amount":"15250.00","charge_code":"_74duiqegQWs8d2RcGJADJpu","currency":"NGN","method":"transfer","paid_at":"2026-11-12T14:15:52.004211","reference":"ORDER-1042","settlement_reference":"000013241112141550000123456789","status":"paid"},"event":"charge.paid"}
+{"data":{"amount":"15250.00","charge_code":"_74duiqegQWs8d2RcGJADJpu","currency":"NGN","method":"transfer","paid_at":"2026-11-12T14:15:52.004211","reference":"ORDER-1042","settlement_reference":"000013241112141550000123456789","status":"paid"},"event":"charge.paid","livemode":true}
 ```
+
+`livemode` is `false` for a test payment. Test events go only to your test
+webhook URL, signed with your test webhook secret, so your live endpoint never
+receives one. Still, never ship an order for an event with `"livemode": false`.
 
 ### 6.2 Check the signature
 
@@ -482,6 +496,10 @@ These calls use your Payverve login (`Authorization: Bearer <access_token>`
 from `/user-login`), and **each needs your transaction PIN** in the body. A
 wrong PIN changes nothing.
 
+Each call changes your **live** settings unless you add `"mode": "test"` to
+the body, which changes the test key, test webhook URL or test webhook secret
+instead. The other mode is never touched.
+
 ### Replace the secret key
 
 Use this if the key is lost or may have leaked.
@@ -547,11 +565,63 @@ Every error has the same shape:
 
 ---
 
-## 9. Things to know before going live
+## 9. Test mode
 
-**There is no test mode yet.** Every key is a live key and every payment
-moves real money. Test with a small amount, e.g. ₦100, and a real bank
-transfer.
+Build and test your whole integration without moving money. Use your
+`sk_test_…` key everywhere you would use the live one: the same endpoints,
+the same responses, with `"livemode": false`.
+
+**What is different about a test charge:**
+
+- It is kept apart from live charges. `GET /charges/{reference}` with the test
+  key only finds test charges, and the live key only live ones. Test and live
+  charges may use the same `reference`.
+- Its checkout page says **TEST MODE**, shows no account number, and cannot be
+  paid with real money: no bank transfer settles it and no wallet pays it.
+- Instead, the checkout page has two buttons: **Simulate successful payment**
+  and **Simulate failure**. Success marks the charge paid (`"method":
+  "simulated"`) and sends `charge.paid` to your test webhook. Failure closes it
+  unpaid (`"status": "expired"`), as if the buyer walked away.
+- In the dashboard, switch to **Test** at the top of the menu to see test
+  payments, test keys and the test webhook.
+
+**Simulating from your own tests.** For automated tests, settle a test charge
+without opening the checkout page:
+
+```bash
+curl -X POST https://api.payverve.ng/charges/ORDER-1042/simulate-payment \
+  -H "Authorization: Bearer sk_test_…" \
+  -H "Content-Type: application/json" \
+  -d '{"outcome": "success"}'
+```
+
+`outcome` is `"success"` (the default) or `"failure"`. The response is the
+charge, as from `GET /charges/{reference}`.
+
+| Status | When |
+|---|---|
+| `403` | You used the live key. Only test charges can be simulated. |
+| `404` | No test charge with that reference. |
+| `409` | The charge is already paid or expired. |
+
+**Shops created before test mode** have no test keys yet. Generate them in the
+dashboard (**API & Webhooks**, in Test mode), or with your login and PIN:
+
+```bash
+curl -X POST https://api.payverve.ng/merchants/me/test-keys \
+  -H "Authorization: Bearer <access_token>" \
+  -H "Content-Type: application/json" \
+  -d '{"transaction_pin": "123456"}'
+```
+
+The test secret key and test webhook secret are shown once. Calling it again
+replaces both.
+
+## 10. Things to know before going live
+
+**Switch to your live key.** Test charges never move money. Once your
+integration works in test mode, use your `sk_live_…` key and live webhook
+secret, then make one real payment with a small amount, e.g. ₦100.
 
 **The buyer must send the exact amount, in one transfer.** Every charge for
 your shop is paid into the same account number, and a bank transfer carries
@@ -578,8 +648,10 @@ name. Tell buyers to expect this. The checkout page already warns them.
 
 ---
 
-## 10. Integration checklist
+## 11. Integration checklist
 
+- [ ] The whole flow works in test mode: a simulated success marks the order
+      paid, a simulated failure does not, and the test webhook is verified.
 - [ ] KYC is done and `GET /merchants/me` shows a `settlement_account_number`.
 - [ ] `secret_key` and `webhook_secret` are in server environment variables,
       not in code, a browser, or a mobile app.
@@ -591,4 +663,6 @@ name. Tell buyers to expect this. The checkout page already warns them.
       redirect on its own.
 - [ ] The webhook handler checks the signature on the raw body, returns 2xx
       quickly, and is safe to run twice for the same event.
+- [ ] Your server uses the `sk_live_…` key in production, and ignores any
+      webhook with `"livemode": false`.
 - [ ] You have done one real end-to-end payment with a small amount.

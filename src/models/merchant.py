@@ -50,6 +50,19 @@ class MerchantModel(db.Model, BaseModel, metaclass=MetaBaseModel):
     # the plaintext to compute the signature.
     webhook_secret = db.Column(db.String(), nullable=True)
 
+    # -- Test mode ----------------------------------------------------------
+    # A second, separate set of credentials. A charge made with the test
+    # secret key is a test charge: it never touches real money and is paid
+    # only by simulation. Null until the owner generates test keys, which
+    # shops created before test mode existed have to do once.
+    test_public_key = db.Column(db.String(), nullable=True, unique=True)
+    test_secret_key_hash = db.Column(db.String(), nullable=True, unique=True)
+    test_secret_key_preview = db.Column(db.String(), nullable=True)
+    # Test events go to their own address, signed with their own secret, so a
+    # shop can point test mode at a development server.
+    test_webhook_url = db.Column(db.String(), nullable=True)
+    test_webhook_secret = db.Column(db.String(), nullable=True)
+
     is_active = db.Column(db.Boolean(), nullable=False, default=True)
 
     created_at = db.Column(db.DateTime(), default=datetime.now, nullable=False)

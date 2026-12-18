@@ -89,6 +89,41 @@
     buttons[i].addEventListener('click', function (e) { copy(e.currentTarget); });
   }
 
+  // Test mode: the buyer's choice is sent to the server, which settles the
+  // test charge and tells the shop; the page then shows the result as usual.
+  var simulateUrl = root.getAttribute('data-simulate-url');
+  var simulateError = document.getElementById('simulate-error');
+  var simulateButtons = root.querySelectorAll('[data-simulate]');
+
+  function simulate(outcome) {
+    for (var j = 0; j < simulateButtons.length; j++) simulateButtons[j].disabled = true;
+    if (simulateError) simulateError.hidden = true;
+    fetch(simulateUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ outcome: outcome }),
+      cache: 'no-store'
+    })
+      .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+      .then(function (res) {
+        var next = res.body && res.body.data && res.body.data.status;
+        if (res.ok && next) { show(next); return; }
+        throw new Error((res.body && res.body.message) || 'could not simulate the payment');
+      })
+      .catch(function (err) {
+        if (simulateError) { simulateError.textContent = err.message; simulateError.hidden = false; }
+        for (var j = 0; j < simulateButtons.length; j++) simulateButtons[j].disabled = false;
+      });
+  }
+
+  if (simulateUrl) {
+    for (var k = 0; k < simulateButtons.length; k++) {
+      simulateButtons[k].addEventListener('click', function (e) {
+        simulate(e.currentTarget.getAttribute('data-simulate'));
+      });
+    }
+  }
+
   // A backgrounded tab on a phone stops timers; catch up when it returns.
   document.addEventListener('visibilitychange', function () {
     if (!document.hidden && status === 'pending') { tick(); poll(false); }

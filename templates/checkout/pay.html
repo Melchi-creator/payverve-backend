@@ -29,7 +29,12 @@
            data-status="{{ charge.status }}"
            data-seconds="{{ charge.seconds_remaining }}"
            data-status-url="{{ status_url }}"
-           data-return-url="{{ charge.return_url or '' }}">
+           data-return-url="{{ charge.return_url or '' }}"
+           {% if not charge.livemode %}data-simulate-url="{{ simulate_url }}"{% endif %}>
+
+    {% if not charge.livemode %}
+    <p class="test-banner">TEST MODE &middot; no real money moves</p>
+    {% endif %}
 
     <div class="summary">
       <p class="muted">You are paying</p>
@@ -40,7 +45,17 @@
 
     <!-- pending -->
     <div class="state" data-when="pending" {% if charge.status != 'pending' %}hidden{% endif %}>
-      {% if charge.bank_transfer.available %}
+      {% if not charge.livemode %}
+      <p class="instruction">
+        This is a test payment. Choose what the buyer does, and the shop is told the
+        result just as it would be for a real one.
+      </p>
+      <div class="simulate">
+        <button type="button" class="button" data-simulate="success">Simulate successful payment</button>
+        <button type="button" class="button secondary" data-simulate="failure">Simulate failure</button>
+      </div>
+      <p class="muted small" id="simulate-error" hidden></p>
+      {% elif charge.bank_transfer.available %}
       <p class="instruction">
         Transfer <strong>exactly &#8358;{{ '{:,.2f}'.format(charge.amount | float) }}</strong>
         to the account below from any Nigerian bank app.
@@ -121,3 +136,4 @@
 {% endif %}
 </body>
 </html>
+

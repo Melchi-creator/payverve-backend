@@ -47,6 +47,11 @@ class WebhookDeliveryModel(db.Model, BaseModel, metaclass=MetaBaseModel):
     payload = db.Column(db.Text, nullable=False)
 
     status = db.Column(db.String(), nullable=False, default=PENDING)
+
+    # Which of the shop's webhook secrets signs it: test events are signed
+    # with the test secret.
+    livemode = db.Column(db.Boolean(), nullable=False, default=True,
+                         server_default='true')
     attempts = db.Column(db.Integer(), nullable=False, default=0)
 
     last_status_code = db.Column(db.Integer(), nullable=True)
