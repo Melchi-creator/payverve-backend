@@ -15,8 +15,8 @@ from sqlalchemy.exc import DataError, \
     SQLAlchemyError
 
 from .notification import NotificationResource
-from ..middlewares import verify_bvn_identity
-from ..models import AdminModel, KYCModel, UserModel
+from ..middlewares import verify_bvn_identity, verify_nin_identity
+from ..models import AdminModel, KYCModel, UserModel, db
 from ..services import registration, virtual_account
 from ..utilities import (encrypt_identifier, hash_identifier,
                          parse_params)
@@ -28,6 +28,8 @@ from ..value_object import BVNCheck, NINCheck
 # and a mismatch names the fields that disagree; without a limit that is a way
 # to read a stranger's date of birth out of their BVN one guess at a time, and
 # in production every guess is a paid lookup. Five covers a few honest typos.
+# BVN and NIN checks share the one count (the bvn_check_* columns predate the
+# NIN check): both are paid lookups that can leak a record field by field.
 BVN_MAX_FAILURES = 5
 BVN_FAILURE_WINDOW = timedelta(hours=24)
 
@@ -50,6 +52,17 @@ def _record_bvn_failure(kyc, now):
     kyc.bvn_check_failed_at = now
     kyc.save()
     return max(BVN_MAX_FAILURES - kyc.bvn_check_failures, 0)
+
+
+def _too_many_checks(retry_at):
+    return jsonify({
+        'code': 429,
+        'status_message': 'too many requests',
+        'message': 'too many failed identity checks, try again '
+                   'in 24 hours or contact support',
+        'data': {'attempts_left': 0,
+                 'retry_after': retry_at.isoformat()}
+    }), 429
 
 
 def _attempts_note(left):
@@ -405,14 +418,7 @@ class KYCResource(Resource):
 
                 if _bvn_failures_in_window(kyc, now) >= BVN_MAX_FAILURES:
                     retry_at = kyc.bvn_check_failed_at + BVN_FAILURE_WINDOW
-                    return jsonify({
-                        'code': 429,
-                        'status_message': 'too many requests',
-                        'message': 'too many failed bvn checks, try again '
-                                   'in 24 hours or contact support',
-                        'data': {'attempts_left': 0,
-                                 'retry_after': retry_at.isoformat()}
-                    }), 429
+                    return _too_many_checks(retry_at)
 
                 owner = UserModel.query.filter_by(id=kyc.user_id).first()
                 identity = verify_bvn_identity(
@@ -432,7 +438,8 @@ class KYCResource(Resource):
                         'status_message': 'bad request',
                         'message': "we couldn't find that bvn, check the "
                                    'number and try again' + _attempts_note(left),
-                        'data': {'mismatched_fields': ['bvn'],
+                        'data': {'identifier': 'bvn',
+                                 'mismatched_fields': ['bvn'],
                                  'attempts_left': left}
                     }), 400
 
@@ -449,7 +456,8 @@ class KYCResource(Resource):
                         'message': f'your {wrong} does not match your bvn '
                                    f'record, please correct it and try again'
                                    + _attempts_note(left),
-                        'data': {'mismatched_fields': identity.mismatches,
+                        'data': {'identifier': 'bvn',
+                                 'mismatched_fields': identity.mismatches,
                                  'attempts_left': left}
                     }), 400
 
@@ -485,6 +493,14 @@ class KYCResource(Resource):
                 kyc.selfie_present = True
                 kyc.tier = 1
 
+                # Committed now, not with the rest. The BVN has just passed
+                # a paid identity check; if the NIN or address below is
+                # refused, the 400 returns before the final save and the
+                # verified BVN was thrown away -- so the customer's retry
+                # paid for the same lookup again. The client already treats
+                # a failed submit as possibly partly saved and reloads.
+                kyc.save()
+
             if 'nin' in fields and fields['nin'] is not None:
                 if kyc.nin_present:
                     return jsonify({
@@ -515,10 +531,65 @@ class KYCResource(Resource):
                         'message': 'we could not verify that nin, please contact support'
                     }), 409
 
+                # Checked against the NIN record like the BVN, before it is
+                # stored or sent on. BellBank takes the NIN as given, so an
+                # invented one only surfaces later as an account that cannot
+                # receive money. After the duplicate check on purpose: a NIN
+                # we would refuse anyway is not worth a paid lookup.
+                now = datetime.now()
+
+                if _bvn_failures_in_window(kyc, now) >= BVN_MAX_FAILURES:
+                    return _too_many_checks(
+                        kyc.bvn_check_failed_at + BVN_FAILURE_WINDOW)
+
+                owner = UserModel.query.filter_by(id=kyc.user_id).first()
+                identity = verify_nin_identity(
+                    fields['nin'],
+                    first_name=owner.first_name if owner else None,
+                    last_name=owner.last_name if owner else None,
+                    date_of_birth=owner.date_of_birth if owner else None,
+                    gender=owner.gender if owner else None)
+
+                if identity.not_found:
+                    left = _record_bvn_failure(kyc, now)
+                    return jsonify({
+                        'code': 400,
+                        'status_message': 'bad request',
+                        'message': "we couldn't find that nin, check the "
+                                   'number and try again' + _attempts_note(left),
+                        'data': {'identifier': 'nin',
+                                 'mismatched_fields': ['nin'],
+                                 'attempts_left': left}
+                    }), 400
+
+                if identity.checked and not identity.ok:
+                    # Field names only, never the record's values.
+                    left = _record_bvn_failure(kyc, now)
+                    wrong = ', '.join(
+                        f.replace('_', ' ') for f in identity.mismatches)
+                    return jsonify({
+                        'code': 400,
+                        'status_message': 'bad request',
+                        'message': f'your {wrong} does not match your nin '
+                                   f'record, please correct it and try again'
+                                   + _attempts_note(left),
+                        'data': {'identifier': 'nin',
+                                 'mismatched_fields': identity.mismatches,
+                                 'attempts_left': left}
+                    }), 400
+
+                if identity.checked:
+                    kyc.bvn_check_failures = 0
+                    kyc.bvn_check_failed_at = None
+
                 kyc.nin = encrypt_identifier(fields['nin'])
                 kyc.nin_hash = nin_hash
                 kyc.nin_present = True
                 kyc.tier = 2
+
+                # Same reason as the BVN: keep what passed if the address
+                # is then refused.
+                kyc.save()
 
                 # if kyc.address_present:
                 #     kyc.tier = 3
@@ -567,7 +638,10 @@ class KYCResource(Resource):
             # would lose that.
             account_number = None
 
-            if kyc.bvn_present and kyc.address_present:
+            # NIN too: BellBank creates a client without one, but holds it
+            # at accountTier null and refuses inbound transfers to it, with
+            # no way to add the NIN afterwards (see services/virtual_account).
+            if kyc.bvn_present and kyc.nin_present and kyc.address_present:
                 try:
                     issued = virtual_account.ensure_ngn_virtual_account(
                         kyc.user_id)
@@ -587,6 +661,9 @@ class KYCResource(Resource):
             }), 200
 
         except IntegrityError:
+            # The failed commit leaves the session unusable until rolled
+            # back; what was committed earlier in this request stays.
+            db.session.rollback()
             return jsonify({
                 'code': 409,
                 'status_message': 'conflict',

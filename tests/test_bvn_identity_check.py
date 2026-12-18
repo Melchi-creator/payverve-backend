@@ -213,6 +213,71 @@ def main():
         _requests.post = _down
         check('idcheck: a connection failure means no answer',
               ih.lookup_bvn('12345678901'), None)
+
+        # -- NIN: same provider, same answers, its own endpoint. ----------
+        nin_record = {'verdict': 'MATCH', 'api_type': 'nin.advance',
+                      'data': {'nin': '70123456789', 'first_name': 'Ifeoma',
+                               'last_name': 'Eze', 'middle_name': '',
+                               'date_of_birth': '1981-10-26',
+                               'gender': 'MALE'}}
+        _requests.post = _post(_Resp(200, {'success': True, 'error': None,
+                                           'data': nin_record}))
+        rec = ih.lookup_nin('70123456789')
+        check('idcheck nin: sent to the nin/advance endpoint', seen['url'],
+              'https://api.idcheck.ng/v1/identity/nin/advance')
+        check('  as {"nin": ...}', seen['json'], {'nin': '70123456789'})
+        check('  record read', (rec['first_name'], rec['date_of_birth']),
+              ('Ifeoma', date(1981, 10, 26)))
+
+        _requests.post = _post(_Resp(404, {'success': False, 'data': None,
+            'error': {'code': 'VER_001', 'name': 'RecordNotFound'}}))
+        check('idcheck nin: live RecordNotFound means not found',
+              ih.lookup_nin('12345678901') is ih.NOT_FOUND, True)
+
+        _requests.post = _post(_Resp(200, {'success': True, 'error': None,
+            'data': {'verdict': 'MISMATCH', 'api_type': 'nin.advance'}}))
+        check('idcheck nin: sandbox MISMATCH with no record is not found',
+              ih.lookup_nin('00000000000') is ih.NOT_FOUND, True)
+
+        # Matching details pass with any key.
+        _requests.post = _post(_Resp(200, {'success': True, 'error': None,
+                                           'data': nin_record}))
+        _config.idcheck_api_key = 'sk_live_x'
+        ok = ih.verify_nin_identity('70123456789', first_name='Ifeoma',
+                                    last_name='Eze',
+                                    date_of_birth=date(1981, 10, 26),
+                                    gender='male')
+        check('verify nin: matching details pass', (ok.checked, ok.ok),
+              (True, True))
+
+        # Wrong details: refused with a live key...
+        wrong = dict(first_name='Ngozi', last_name='Adeyemi',
+                     date_of_birth=date(1997, 7, 21), gender='male')
+        live = ih.verify_nin_identity('70123456789', **wrong)
+        check('verify nin: live key refuses a mismatch',
+              (live.checked, live.ok, live.mismatches),
+              (True, False, ['first_name', 'last_name', 'date_of_birth']))
+
+        # ...allowed with a sandbox key, whose records are invented.
+        _config.idcheck_api_key = 'sk_test_x'
+        sandbox = ih.verify_nin_identity('70123456789', **wrong)
+        check('verify nin: sandbox key allows a mismatch',
+              (sandbox.checked, sandbox.ok, sandbox.reason),
+              (True, True, 'sandbox'))
+
+        # But a NIN with no record is refused even in the sandbox.
+        _requests.post = _post(_Resp(200, {'success': True, 'error': None,
+            'data': {'verdict': 'MISMATCH', 'api_type': 'nin.advance'}}))
+        gone = ih.verify_nin_identity('00000000000', **wrong)
+        check('verify nin: sandbox key still refuses an unknown nin',
+              (gone.ok, gone.not_found), (False, True))
+
+        # The BVN check is not relaxed by a sandbox key.
+        _requests.post = _post(_Resp(200, {'success': True, 'error': None,
+            'data': {**nin_record, 'api_type': 'bvn.advance'}}))
+        bvn = ih.verify_bvn_identity('22233344455', **wrong)
+        check('verify bvn: sandbox key does not relax the bvn check',
+              bvn.ok, False)
     finally:
         _requests.post = real_post
         _config.identity_provider = real_provider

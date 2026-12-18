@@ -126,11 +126,30 @@ def main():
         check('  still no virtual account',
               VirtualAccountNumberModel.query.count(), 0)
 
+        # No nin -> refused before the bank is called. BellBank would issue
+        # an account that can never receive a transfer, and it cannot be
+        # repaired afterwards.
+        def _no_bank_call(*a, **k):
+            raise AssertionError('bank called without a nin')
+
+        middlewares.BellbankHelper.bellbank_virtual_account = \
+            staticmethod(_no_bank_call)
+        try:
+            virtual_account.provision_ngn_virtual_account(
+                user, wallet, '22222222222', '12 Broad St', ngn.id)
+            check('missing nin refused', 'no error', 'RegistrationError')
+        except registration.RegistrationError as e:
+            check('missing nin refused', (e.code, 'nin' in e.message),
+                  (400, True))
+        check('  still no virtual account',
+              VirtualAccountNumberModel.query.count(), 0)
+
         # Bank refuses -> nothing written.
         stub_bank(_BankResponse(400, {'message': 'invalid bvn'}))
         try:
             virtual_account.provision_ngn_virtual_account(
-                user, wallet, '22222222222', '12 Broad St', ngn.id)
+                user, wallet, '22222222222', '12 Broad St', ngn.id,
+                nin='70123456789')
             check('bank rejection surfaced', 'no error', 'RegistrationError')
         except registration.RegistrationError as e:
             check('bank rejection surfaced', (e.code, e.message),
@@ -143,7 +162,8 @@ def main():
         stub_bank(_BankResponse(200, {'data': {}}))
         try:
             virtual_account.provision_ngn_virtual_account(
-                user, wallet, '22222222222', '12 Broad St', ngn.id)
+                user, wallet, '22222222222', '12 Broad St', ngn.id,
+                nin='70123456789')
             check('empty bank response refused', 'no error', 'RegistrationError')
         except registration.RegistrationError as e:
             check('empty bank response refused', e.code, 502)
@@ -156,7 +176,8 @@ def main():
                   existing_client={'accountNumber': '1000137010',
                                    'externalReference': 'bb-ext-0'})
         virtual_account.provision_ngn_virtual_account(
-            user, wallet, '22222222222', '12 Broad St', ngn.id)
+            user, wallet, '22222222222', '12 Broad St', ngn.id,
+                nin='70123456789')
         db.session.commit()
         recovered = VirtualAccountNumberModel.query.first()
         check('existing bank account recovered on refusal',
@@ -173,7 +194,8 @@ def main():
             'bankName': 'bellbank microfinance bank',
         }}))
         virtual_account.provision_ngn_virtual_account(
-            user, wallet, '22222222222', '12 Broad St', ngn.id)
+            user, wallet, '22222222222', '12 Broad St', ngn.id,
+                nin='70123456789')
         db.session.commit()
 
         issued = VirtualAccountNumberModel.query.first()
@@ -213,7 +235,8 @@ def main():
 
         middlewares.BellbankHelper.bellbank_virtual_account = staticmethod(_explode)
         virtual_account.provision_ngn_virtual_account(
-            user, wallet, '22222222222', '12 Broad St', ngn.id)
+            user, wallet, '22222222222', '12 Broad St', ngn.id,
+                nin='70123456789')
         db.session.commit()
         check('re-provision is a no-op',
               VirtualAccountNumberModel.query.first().account_number,

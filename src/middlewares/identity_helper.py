@@ -42,6 +42,17 @@ against the sandbox in Dec 2026:
   known BVN    200, data.verdict "MATCH", record in data.data (snake_case)
   unknown BVN  200, data.verdict "MISMATCH", no data.data
   bad format   400, error.code VAL_002
+The NIN endpoint, POST /v1/identity/nin/advance {"nin": "..."}, answers the
+same way. The live service reports an unknown NIN as 404 VER_001
+RecordNotFound; the sandbox as 200 MISMATCH with no record.
+
+THE NIN IN THE SANDBOX
+----------------------
+The sandbox invents a person per number, and a different one for the BVN and
+the NIN: no test customer can match both. So with a sandbox key (sk_test_) a
+NIN whose details disagree is logged and allowed, while a NIN with no record is
+still refused. A live key always enforces the full check -- the relaxation
+follows the key, so it cannot be left switched on in production by mistake.
 """
 import re
 import uuid
@@ -88,6 +99,8 @@ class BvnCheck:
 # lookup_bvn's answer when the provider says the BVN does not exist, as
 # distinct from None (no answer at all).
 BVN_NOT_FOUND = object()
+# The same answer for any identifier; the name above predates the NIN.
+NOT_FOUND = BVN_NOT_FOUND
 
 
 def _provider():
@@ -165,13 +178,25 @@ def lookup_bvn(bvn):
     exists; or None when there was no usable answer. Never raises: a provider
     outage must not take the KYC endpoint down with it.
     """
+    return _lookup('bvn', bvn)
+
+
+def lookup_nin(nin):
+    """The identity the selected provider holds against this NIN.
+
+    Same answers as lookup_bvn: a normalised dict, NOT_FOUND, or None.
+    """
+    return _lookup('nin', nin)
+
+
+def _lookup(kind, number):
     if not is_configured():
         return None
 
     if _provider() == 'dojah':
-        return _lookup_bvn_dojah(bvn)
+        return _lookup_dojah(kind, number)
 
-    return _lookup_bvn_idcheck(bvn)
+    return _lookup_idcheck(kind, number)
 
 
 _FIRST_NAME_KEYS = ('first_name', 'firstName', 'firstname')
@@ -192,16 +217,21 @@ def _identity_from(entity):
     }
 
 
-def _lookup_bvn_dojah(bvn):
+# Dojah's lookup per identifier. The NIN path follows Dojah's documentation
+# and has not been tried against their API: Payverve never had Dojah keys.
+_DOJAH_PATHS = {'bvn': '/api/v1/kyc/bvn/full', 'nin': '/api/v1/kyc/nin'}
+
+
+def _lookup_dojah(kind, number):
 
     try:
         base = (getattr(config, 'dojah_base_url', '')
                 or 'https://api.dojah.io').rstrip('/')
-        url = f'{base}/api/v1/kyc/bvn/full'
+        url = f'{base}{_DOJAH_PATHS[kind]}'
 
         response = requests.get(
             url,
-            params={'bvn': str(bvn).strip()},
+            params={kind: str(number).strip()},
             headers={
                 'AppId': config.dojah_app_id,
                 'Authorization': config.dojah_secret_key,
@@ -212,12 +242,12 @@ def _lookup_bvn_dojah(bvn):
         # Dojah answers 404 {"error": "Invalid BVN"} for a number it holds no
         # record of. That is an answer about the BVN, not an outage.
         if response.status_code == 404:
-            print('[identity] bvn lookup: provider has no record of that bvn')
+            print(f'[identity] {kind} lookup: provider has no record of that {kind}')
             return BVN_NOT_FOUND
 
         if response.status_code != 200:
-            # Deliberately does not log the bvn.
-            print(f'[identity] bvn lookup returned HTTP '
+            # Deliberately does not log the number.
+            print(f'[identity] {kind} lookup returned HTTP '
                   f'{response.status_code}')
             return None
 
@@ -225,13 +255,13 @@ def _lookup_bvn_dojah(bvn):
         entity = body.get('entity') or body.get('data') or body
 
         if not isinstance(entity, dict) or not entity:
-            print('[identity] bvn lookup returned no entity')
+            print(f'[identity] {kind} lookup returned no entity')
             return None
 
         return _identity_from(entity)
 
     except Exception as e:
-        print(f'[identity] bvn lookup failed: {type(e).__name__}: {e}')
+        print(f'[identity] {kind} lookup failed: {type(e).__name__}: {e}')
         return None
 
 
@@ -240,14 +270,14 @@ def _lookup_bvn_dojah(bvn):
 _IDCHECK_NO_RECORD = {'MISMATCH', 'NOT_FOUND', 'NO_MATCH', 'NO_RECORD'}
 
 
-def _lookup_bvn_idcheck(bvn):
+def _lookup_idcheck(kind, number):
     try:
         base = (_setting('idcheck_base_url')
                 or 'https://api.idcheck.ng').rstrip('/')
 
         response = requests.post(
-            f'{base}/v1/identity/bvn/advance',
-            json={'bvn': str(bvn).strip()},
+            f'{base}/v1/identity/{kind}/advance',
+            json={kind: str(number).strip()},
             headers={
                 'Authorization': f'Bearer {config.idcheck_api_key.strip()}',
                 # Required on every POST. A fresh one per call: a retry of
@@ -269,17 +299,17 @@ def _lookup_bvn_idcheck(bvn):
         code = str(error.get('code') or '')
         name = str(error.get('name') or '')
 
-        # A VER_ error named not-found is about the BVN. Deliberately narrow:
+        # A VER_ error named not-found is about the number. Deliberately narrow:
         # IDCheck also answers SYS_003 "NotFound" for an unknown *route*, and
         # reading that as "no such BVN" would tell every customer their real
-        # BVN is wrong.
+        # number is wrong.
         if code.startswith('VER_') and 'notfound' in name.lower():
-            print('[identity] bvn lookup: provider has no record of that bvn')
+            print(f'[identity] {kind} lookup: provider has no record of that {kind}')
             return BVN_NOT_FOUND
 
         if response.status_code != 200 or body.get('success') is not True:
-            # Deliberately does not log the bvn.
-            print(f'[identity] bvn lookup returned HTTP '
+            # Deliberately does not log the number.
+            print(f'[identity] {kind} lookup returned HTTP '
                   f'{response.status_code} {code} {name}'.rstrip())
             return None
 
@@ -288,18 +318,18 @@ def _lookup_bvn_idcheck(bvn):
         record = result.get('data')
 
         if verdict in _IDCHECK_NO_RECORD and not record:
-            print('[identity] bvn lookup: provider has no record of that bvn')
+            print(f'[identity] {kind} lookup: provider has no record of that {kind}')
             return BVN_NOT_FOUND
 
         if verdict != 'MATCH' or not isinstance(record, dict) or not record:
-            print(f'[identity] bvn lookup returned verdict {verdict or "none"} '
+            print(f'[identity] {kind} lookup returned verdict {verdict or "none"} '
                   f'without a usable record')
             return None
 
         return _identity_from(record)
 
     except Exception as e:
-        print(f'[identity] bvn lookup failed: {type(e).__name__}: {e}')
+        print(f'[identity] {kind} lookup failed: {type(e).__name__}: {e}')
         return None
 
 
@@ -317,9 +347,41 @@ def verify_bvn_identity(bvn, first_name=None, last_name=None,
               f'({_provider()}: {hint}); identity was NOT checked')
         return BvnCheck(checked=False, reason='not configured')
 
-    record = lookup_bvn(bvn)
+    return _check_record(lookup_bvn(bvn), first_name, last_name,
+                         date_of_birth, gender)
 
-    if record is BVN_NOT_FOUND:
+
+def _sandbox_key():
+    return (_provider() == 'idcheck'
+            and _setting('idcheck_api_key').startswith('sk_test_'))
+
+
+def verify_nin_identity(nin, first_name=None, last_name=None,
+                        date_of_birth=None, gender=None):
+    """Compare submitted details against the NIN record. Returns a BvnCheck.
+
+    See the module docstring on why a sandbox key only enforces existence.
+    """
+    if not is_configured():
+        print(f'[identity] NIN verification is not configured '
+              f'({_provider()}); identity was NOT checked')
+        return BvnCheck(checked=False, reason='not configured')
+
+    result = _check_record(lookup_nin(nin), first_name, last_name,
+                           date_of_birth, gender)
+
+    if result.checked and result.mismatches and _sandbox_key():
+        print(f'[identity] sandbox: nin record disagrees on '
+              f'{", ".join(result.mismatches)}; allowed because sandbox '
+              f'records are invented. A live key refuses this.')
+        return BvnCheck(checked=True, ok=True, reason='sandbox')
+
+    return result
+
+
+def _check_record(record, first_name, last_name, date_of_birth, gender):
+    """Turn a lookup answer into a BvnCheck against the submitted details."""
+    if record is NOT_FOUND:
         return BvnCheck(checked=True, ok=False, reason='not found',
                         not_found=True)
 

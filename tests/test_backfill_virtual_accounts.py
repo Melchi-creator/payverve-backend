@@ -43,7 +43,8 @@ import src.middlewares as middlewares  # noqa: E402
 from src.models import (CurrencyModel, KYCModel, UserModel,  # noqa: E402
                         VirtualAccountNumberModel, WalletModel, db)
 from src.services import registration, virtual_account  # noqa: E402
-from src.utilities import Cryptographer  # noqa: E402
+from src.utilities import (Cryptographer, decrypt_identifier,  # noqa: E402
+                           encrypt_identifier)
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 app = Flask(__name__, template_folder=os.path.join(_ROOT, 'templates'))
@@ -96,7 +97,10 @@ def make_user(ngn, tag, with_kyc):
     db.session.commit()
 
     if with_kyc:
-        db.session.add(KYCModel(user_id=user.id, bvn=f'{abs(hash(tag)) % 10**11:011d}',
+        # Encrypted, as the columns are in production since c7a4e1b93d60.
+        db.session.add(KYCModel(user_id=user.id,
+                                bvn=encrypt_identifier(f'{abs(hash(tag)) % 10**11:011d}'),
+                                nin=encrypt_identifier(f'{abs(hash(tag + "n")) % 10**11:011d}'),
                                 address='12 Broad Street, Lagos', tier=3))
         db.session.commit()
 
@@ -115,9 +119,10 @@ def is_bellbank(virtual_account):
 
 def kyc_details(user_id):
     kyc = KYCModel.query.filter_by(user_id=user_id).first()
-    if not kyc or not kyc.bvn or not kyc.address:
-        return None, None
-    return kyc.bvn, kyc.address
+    if not kyc or not kyc.bvn or not kyc.nin or not kyc.address:
+        return None, None, None
+    return (decrypt_identifier(kyc.bvn), decrypt_identifier(kyc.nin),
+            kyc.address)
 
 
 def run_backfill(ngn, apply_changes):
@@ -137,9 +142,9 @@ def run_backfill(ngn, apply_changes):
             tally['on another provider'] += 1
             continue
 
-        bvn, address = kyc_details(wallet.user_id)
+        bvn, nin, address = kyc_details(wallet.user_id)
 
-        if not bvn or not address:
+        if not bvn or not nin or not address:
             tally['waiting on kyc'] += 1
             continue
 
@@ -148,7 +153,7 @@ def run_backfill(ngn, apply_changes):
 
         try:
             virtual_account.provision_ngn_virtual_account(
-                user, wallet, bvn, address, ngn.id)
+                user, wallet, bvn, address, ngn.id, nin=nin)
             db.session.commit()
             tally['provisioned'] += 1
         except registration.RegistrationError:
@@ -173,7 +178,8 @@ def main():
 
         # 'done' already has an account, as if provisioned earlier.
         virtual_account.provision_ngn_virtual_account(
-            done, done_wallet, '11111111111', '1 Old Road', ngn.id)
+            done, done_wallet, '11111111111', '1 Old Road', ngn.id,
+            nin='70111111111')
         db.session.commit()
         before_done = existing_account(done_wallet).account_number
 

@@ -43,6 +43,11 @@ from flask import Flask, request  # noqa: E402
 import src.resources  # noqa: F401,E402  (resources before middlewares)
 import src.resources.kyc as kyc_module  # noqa: E402
 from src.middlewares.identity_helper import BvnCheck  # noqa: E402
+
+# The NIN check is a paid lookup; these tests are about other rules,
+# so it always passes here and never reaches the network.
+kyc_module.verify_nin_identity = \
+    lambda *a, **k: BvnCheck(checked=True, ok=True)
 from src.models import KYCModel, UserModel, db  # noqa: E402
 from src.resources.kyc import BVN_MAX_FAILURES, KYCResource  # noqa: E402
 from src.resources.merchant import MerchantDashboardResource  # noqa: E402
